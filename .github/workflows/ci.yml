@@ -32,6 +32,7 @@ jobs:
           --health-timeout 5s
           --health-retries 20
           --health-start-period 15s
+
       postgres:
         image: postgres:17
         env:
@@ -45,6 +46,19 @@ jobs:
           --health-interval 2s
           --health-timeout 2s
           --health-retries 15
+
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.9.0
+        ports:
+          - 8474:8474    # API
+          - 19092:19092  # прокси-порт для Kafka chaos-тестов
+        options: >-
+          --health-cmd "wget -q -O- http://localhost:8474/version || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+          --health-start-period 10s
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -54,6 +68,33 @@ jobs:
         with:
           go-version: '1.23'
 
+      - name: Initialize Toxiproxy proxy
+        run: |
+          echo "Ждём готовность Toxiproxy API..."
+          for i in {1..30}; do
+            if curl -sf http://localhost:8474/version > /dev/null; then
+              echo "Toxiproxy готов"
+              break
+            fi
+            sleep 1
+          done
+          
+          echo "Создаём прокси kafka (19092 → kafka:9092)..."
+          # Используем имя сервиса из docker network
+          KAFKA_HOST=$(getent hosts kafka | awk '{print $1}')
+          if [ -z "$KAFKA_HOST" ]; then
+            KAFKA_HOST="kafka"
+          fi
+          
+          curl -sf -X POST http://localhost:8474/proxies \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"kafka\",\"listen\":\"0.0.0.0:19092\",\"upstream\":\"${KAFKA_HOST}:9092\",\"enabled\":true}"
+          
+          echo "Проверяем прокси..."
+          curl -sf http://localhost:8474/proxies/kafka
+          echo ""
+          echo "Toxiproxy прокси kafka настроен: localhost:19092 → kafka:9092"
+
       - name: Run linter
         uses: golangci/golangci-lint-action@v7
         with:
@@ -62,5 +103,7 @@ jobs:
       - name: Run tests
         env:
           TEST_KAFKA_BROKERS: localhost:9092
+          TEST_KAFKA_CHAOS_BROKER: localhost:19092
+          TEST_TOXIPROXY: http://localhost:8474
           TEST_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/eventpipe?sslmode=disable
         run: go test ./... -v -race
