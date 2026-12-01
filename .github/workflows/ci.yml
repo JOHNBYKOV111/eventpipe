@@ -50,10 +50,11 @@ jobs:
       toxiproxy:
         image: ghcr.io/shopify/toxiproxy:2.9.0
         ports:
-          - 8474:8474    # API
-          - 19092:19092  # прокси-порт для Kafka chaos-тестов
+          - 8474:8474
+          - 19092:19092
+        # Убираем --health-cmd: в scratch-образе нет wget/curl,
+        # проверяем готовность из runner'а в отдельном step.
         options: >-
-          --health-cmd "wget -q -O- http://localhost:8474/version || exit 1"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 15
@@ -68,19 +69,24 @@ jobs:
         with:
           go-version: '1.23'
 
+      - name: Wait for Toxiproxy API
+        run: |
+          echo "Ждём готовности Toxiproxy API на localhost:8474..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8474/version > /dev/null 2>&1; then
+              echo "✅ Toxiproxy готов после $i попыток"
+              curl -s http://localhost:8474/version
+              exit 0
+            fi
+            echo "  попытка $i: API не отвечает, ждём 2s..."
+            sleep 2
+          done
+          echo "❌ Toxiproxy не стартовал за 60s"
+          exit 1
+
       - name: Initialize Toxiproxy proxy
         run: |
-          echo "Ждём готовность Toxiproxy API..."
-          for i in {1..30}; do
-            if curl -sf http://localhost:8474/version > /dev/null; then
-              echo "Toxiproxy готов"
-              break
-            fi
-            sleep 1
-          done
-          
           echo "Создаём прокси kafka (19092 → kafka:9092)..."
-          # Используем имя сервиса из docker network
           KAFKA_HOST=$(getent hosts kafka | awk '{print $1}')
           if [ -z "$KAFKA_HOST" ]; then
             KAFKA_HOST="kafka"
@@ -90,10 +96,11 @@ jobs:
             -H "Content-Type: application/json" \
             -d "{\"name\":\"kafka\",\"listen\":\"0.0.0.0:19092\",\"upstream\":\"${KAFKA_HOST}:9092\",\"enabled\":true}"
           
+          echo ""
           echo "Проверяем прокси..."
           curl -sf http://localhost:8474/proxies/kafka
           echo ""
-          echo "Toxiproxy прокси kafka настроен: localhost:19092 → kafka:9092"
+          echo "✅ Toxiproxy прокси настроен: localhost:19092 → kafka:9092"
 
       - name: Run linter
         uses: golangci/golangci-lint-action@v7
