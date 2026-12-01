@@ -1,0 +1,64 @@
+// Пакет loadgen — генератор нагрузки для разработки и ручных проверок.
+// Логика вынесена из main.go, чтобы её можно было тестировать реальными
+// прогонами без моков: шов PublishFn в тестах закрывается счётчиком,
+// в бою — настоящим gRPC-клиентом.
+package loadgen
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	eventpipev1 "github.com/johnbykov1989/eventpipe/internal/eventpipev1"
+)
+
+// BuildPublishRequest собирает запрос публикации с уникальным id
+// в пределах прогона: id включает метку времени и порядковый номер.
+func BuildPublishRequest(unixMilli, seq int64) (*eventpipev1.PublishRequest, error) {
+	ev := &eventpipev1.Event{
+		Id:      fmt.Sprintf("evt-load-%d-%d", unixMilli, seq),
+		Type:    "loadgen.tick",
+		Payload: []byte(fmt.Sprintf(`{"seq":%d}`, seq)),
+	}
+	if err := eventpipev1.ValidateEvent(ev); err != nil {
+		return nil, fmt.Errorf("loadgen: событие не прошло валидацию: %w", err)
+	}
+	return &eventpipev1.PublishRequest{Event: ev}, nil
+}
+
+// RunOptions — параметры прогона.
+type RunOptions struct {
+	// Count — сколько событий опубликовать.
+	Count int
+	// Logger — куда писать прогресс; nil допустим, тогда лог молчит.
+	Logger *slog.Logger
+	// PublishFn — шов публикации: вызывается для каждого события,
+	// возвращает ошибку, чтобы прервать прогон.
+	PublishFn func(seq int) error
+}
+
+// Run публикует Count событий через PublishFn и возвращает число
+// успешно опубликованных. Первая ошибка останавливает прогон.
+func Run(ctx context.Context, opts RunOptions) (int, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(discard{}, nil))
+	}
+
+	published := 0
+	for seq := 0; seq < opts.Count; seq++ {
+		if err := ctx.Err(); err != nil {
+			return published, fmt.Errorf("loadgen: контекст: %w", err)
+		}
+		if err := opts.PublishFn(seq); err != nil {
+			return published, fmt.Errorf("loadgen: publish seq=%d: %w", seq, err)
+		}
+		published++
+		logger.Info("loadgen: ok", "seq", seq)
+	}
+	return published, nil
+}
+
+type discard struct{}
+
+func (discard) Write(p []byte) (int, error) { return len(p), nil }

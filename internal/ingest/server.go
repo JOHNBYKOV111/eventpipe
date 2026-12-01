@@ -1,0 +1,159 @@
+// Package ingest содержит gRPC-сервер приёма событий: сервис EventPipe
+// (Health; Publish/PublishBatch подключим следующим шагом), интерсепторы
+// recover и request-id.
+package ingest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	eventpipev1 "github.com/johnbykov1989/eventpipe/internal/eventpipev1"
+)
+
+// RequestIDMetadataKey — имя метадаты, в которой ходит request-id.
+const RequestIDMetadataKey = "x-request-id"
+
+// maxRequestIDBytes — лимит длины request-id от клиента.
+const maxRequestIDBytes = 128
+
+// Server — реализация сервиса EventPipe. Health пока статический;
+// доступность Kafka подключим в П8, как отмечено в контракте.
+type Server struct {
+	eventpipev1.UnimplementedEventPipeServer
+	// seq — заглушка оффсетов до подключения Kafka (монотонный счётчик).
+	seq atomic.Int64
+}
+
+// New создаёт сервис.
+func New() *Server { return &Server{} }
+
+// Register регистрирует сервис на gRPC-сервере.
+func (s *Server) Register(g *grpc.Server) {
+	eventpipev1.RegisterEventPipeServer(g, s)
+}
+
+// Health — живость сервиса.
+func (s *Server) Health(
+	ctx context.Context,
+	req *eventpipev1.HealthCheckRequest,
+) (*eventpipev1.HealthCheckResponse, error) {
+	return &eventpipev1.HealthCheckResponse{
+		Status: eventpipev1.HealthCheckResponse_SERVING,
+	}, nil
+}
+
+// NewGRPCServer собирает gRPC-сервер с полной цепочкой интерсепторов.
+func NewGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
+	return grpc.NewServer(append(opts,
+		grpc.ChainUnaryInterceptor(RecoverUnaryInterceptor, RequestIDUnaryInterceptor),
+		grpc.ChainStreamInterceptor(RecoverStreamInterceptor, RequestIDStreamInterceptor),
+	)...)
+}
+
+// RecoverUnaryInterceptor превращает панику в codes.Internal, не роняя процесс.
+func RecoverUnaryInterceptor(
+	ctx context.Context,
+	req any,
+	_ *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = status.Errorf(codes.Internal, "internal panic: %v", r)
+		}
+	}()
+	return handler(ctx, req)
+}
+
+// RecoverStreamInterceptor — то же для стримов.
+func RecoverStreamInterceptor(
+	srv any,
+	ss grpc.ServerStream,
+	_ *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = status.Errorf(codes.Internal, "internal panic: %v", r)
+		}
+	}()
+	return handler(srv, ss)
+}
+
+// RequestIDUnaryInterceptor берёт x-request-id из метадаты клиента или
+// генерирует новый, возвращает его в заголовке ответа и пишет в лог.
+func RequestIDUnaryInterceptor(
+	ctx context.Context,
+	req any,
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (any, error) {
+	ctx, rid := withRequestID(ctx)
+	_ = grpc.SetHeader(ctx, metadata.Pairs(RequestIDMetadataKey, rid))
+	slog.Info("grpc: запрос", "method", info.FullMethod, "request_id", rid)
+	return handler(ctx, req)
+}
+
+// RequestIDStreamInterceptor — то же для стримов.
+func RequestIDStreamInterceptor(
+	srv any,
+	ss grpc.ServerStream,
+	_ *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) error {
+	ctx, rid := withRequestID(ss.Context())
+	_ = ss.SetHeader(metadata.Pairs(RequestIDMetadataKey, rid))
+	return handler(srv, &requestIDStream{ServerStream: ss, ctx: ctx})
+}
+
+// withRequestID достаёт request-id из входящей метадаты (если валиден) или
+// генерирует новый и кладёт в контекст.
+func withRequestID(ctx context.Context) (context.Context, string) {
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get(RequestIDMetadataKey); len(vals) > 0 {
+			rid := strings.TrimSpace(vals[0])
+			if rid != "" && len(rid) <= maxRequestIDBytes {
+				return context.WithValue(ctx, requestIDKey{}, rid), rid
+			}
+		}
+	}
+	rid := newRequestID()
+	return context.WithValue(ctx, requestIDKey{}, rid), rid
+}
+
+type requestIDKey struct{}
+
+// RequestIDFromContext возвращает request-id из контекста (пусто — если нет).
+func RequestIDFromContext(ctx context.Context) string {
+	rid, _ := ctx.Value(requestIDKey{}).(string)
+	return rid
+}
+
+// newRequestID — 16 случайных байт в hex; при сбое источника энтропии —
+// нанотайм-фолбэк (лучше пустоты, коллизии не критичны).
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("rid-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// requestIDStream подменяет контекст стрима на обогащённый request-id.
+type requestIDStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *requestIDStream) Context() context.Context { return s.ctx }

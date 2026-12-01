@@ -1,0 +1,22 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - gosec
+    - misspell
+    - unconvert
+    - unparam
+    - copyloopvar
+  exclusions:
+    rules:
+      # Тестовый код: t.Fatal не возвращает ошибку, но errcheck это не волнует.
+      - path: _test\.go
+        linters:
+          - errcheck

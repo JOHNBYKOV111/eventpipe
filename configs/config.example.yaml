@@ -1,0 +1,53 @@
+# configs/config.example.yaml
+# Конфигурация eventpipe (Production Ready)
+
+# --- Server ---
+grpc_port: 50051
+metrics_port: 9090
+
+# --- Auth (П3) ---
+# dev_key обязателен: пустой или без префикса "epk-" — ingestd не стартует
+# (fail-fast в NewAuthenticator в cmd/ingestd/main.go).
+# Значение задаётся через config.yaml в реальном окружении или через env:
+# EVENTPIPE_AUTH_DEV_KEY. Пример ключа для локального запуска:
+#   EVENTPIPE_AUTH_DEV_KEY=epk-dev-local-change-me-0123456789abcdef
+auth: {}
+
+# --- Kafka ---
+kafka:
+  brokers:
+    - "localhost:9092"
+  topic: "events"
+  partitions: 6
+  group_id: "eventpipe-consumer"
+  # Настройки продюсера
+  producer:
+    max_buffered_records: 10000
+    acks: "all"
+    idempotent: true
+
+# --- PostgreSQL ---
+postgres:
+  # DSN для pgxpool
+  dsn: "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  # DSN для миграций (golang-migrate)
+  migrate_dsn: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  max_conns: 20
+
+# --- Redis ---
+redis:
+  addr: "localhost:56379"
+  password: ""
+  db: 0
+  # TTL для дедупликации (должен быть меньше окна повторной доставки)
+  dedup_ttl: "5m"
+
+# --- Retry & Backoff ---
+retry:
+  max_attempts: 5
+  initial_backoff: "100ms"
+  max_backoff: "2s"
+
+# --- DLQ ---
+dlq:
+  topic: "events.dlq"

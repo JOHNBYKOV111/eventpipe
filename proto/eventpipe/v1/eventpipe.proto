@@ -1,0 +1,86 @@
+// Контракт EventPipe v1.
+//
+// Версионирование: пакеты версионированы eventpipe.v1; ломающие изменения
+// идут в eventpipe.v2, v1 замораживается. Поля только добавляются с новыми
+// номерами, существующие не переиспользуются.
+syntax = "proto3";
+
+package eventpipe.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/johnbykov1989/eventpipe/internal/eventpipev1;eventpipev1";
+
+// Event — единица потока.
+//
+// Идемпотентность: id — уникальный ключ события от продюсера. Повторная
+// публикация события с тем же id не создаёт дубликата: consumerd дедуплицирует
+// по id через Redis (TTL из конфига, поле DedupTTL).
+message Event {
+  // Уникальный идентификатор события. Непустой, максимум 128 байт.
+  string id = 1;
+  // Тип события в точечной нотации, например "order.created".
+  // Непустой, максимум 128 байт.
+  string type = 2;
+  // Момент возникновения события у источника (не время публикации).
+  google.protobuf.Timestamp occurred_at = 3;
+  // Тело события — валидный JSON, не более 64 КБ (65536 байт).
+  bytes payload = 4;
+  // Произвольные метаданные. Не более 32 записей,
+  // ключ и значение — до 256 байт каждый.
+  map<string, string> metadata = 5;
+}
+
+message PublishRequest {
+  Event event = 1;
+}
+
+message PublishResponse {
+  // Эхо id опубликованного события.
+  string id = 1;
+  // Партиция топика, куда легло событие.
+  int64 partition = 2;
+  // Offset события в партиции.
+  int64 offset = 3;
+}
+
+message PublishBatchRequest {
+  // От 1 до 100 событий. Порядок значим: статусы ответа соответствуют индексам.
+  repeated Event events = 1;
+}
+
+message PublishBatchResponse {
+  // Статус по каждому событию батча: statuses[i] — результат events[i].
+  repeated PublishStatus statuses = 1;
+}
+
+// PublishStatus — результат публикации одного события батча.
+message PublishStatus {
+  // Индекс события в запросе.
+  int64 index = 1;
+  bool ok = 2;
+  // Причина отказа в человекочитаемом виде; пусто при ok = true.
+  string error = 3;
+  int64 partition = 4;
+  int64 offset = 5;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+  }
+  ServingStatus status = 1;
+}
+
+service EventPipe {
+  // Publish — публикация одиночного события в топик events.
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  // PublishBatch — публикация батча до 100 событий с per-index статусами.
+  rpc PublishBatch(PublishBatchRequest) returns (PublishBatchResponse);
+  // Health — живость сервиса (учитывает доступность Kafka, см. П8).
+  rpc Health(HealthCheckRequest) returns (HealthCheckResponse);
+}

@@ -1,0 +1,72 @@
+cd /home/johnbykov1989/projects/eventpipe
+
+cat > docs/eventpipe-architecture.txt <<'EOF'
+================================================================================
+ eventpipe — архитектура v1 (ASCII-схема, согласована с планом работ v1.7)
+================================================================================
+
+ Константы v1:  grpc_port 50051 · metrics_port 9090 · topic events, 6 партиций
+ Формула глубины DLQ: HW − LW   (осознанное решение v1 — единая формулировка)
+
+================================================================================
+
+                          +---------------------------+
+        клиенты  -------> |  ingestd                  |
+        (gRPC Publish,    |  grpc_port :50051         |
+         PublishBatch)    |  metrics_port :9090       |
+                          +------------+--------------+
+                                       |
+                                       v  produce
+                          +---------------------------+
+                          |  Kafka                    |
+                          |  topic: events            |
+                          |  партиций: 6              |
+                          +------------+--------------+
+                                       |
+                                       v  consume (группа eventpipe-consumer,
+                          +-------------- воркер на партицию, лимит не ставим)
+                          |  consumerd                |
+                          |  - consume из Kafka       |
+                          |  - дедупликация в Redis   |
+                          |  - запись в Postgres      |
+                          +------+------+------+------+
+                                 |             |
+                     успех       |             |  ошибка / ядовитое событие
+                                 v             v
+                          +-------------+   +--------------------+
+                          |  Postgres   |   |  Kafka DLQ         |
+                          |  :5432      |   |  topic: events.dlq |
+                          |  eventpipe  |   |  глубина: HW - LW  |
+                          +-------------+   +--------------------+
+
+ Дедупликация: Redis :6379 (SET NX EX, ttl = redis.dedup_ttl, дефолт 5m)
+
+================================================================================
+
+ Инфраструктура стенда (docker compose):
+
+   kafka      apache/kafka:4.0.0        :9092
+   postgres   postgres:17               :5432
+   redis      redis:7                   :6379
+   toxiproxy  ghcr.io/shopify/toxiproxy :8474   [профиль chaos]
+
+ Отказные сценарии — только реальные (правило 4 AGENTS.md):
+   kill контейнеров · toxiproxy (latency/bandwidth/timeout) · ядовитые события
+
+================================================================================
+
+ Поток данных:
+
+   Publish(id, payload) --> ingestd --> Kafka(events, партиционируется
+   по id) --> consumerd --> [Redis dedup: пропустить дубль] --> Postgres
+   --> ack. Ошибка после retry.max_attempts --> events.dlq --> ручной
+   разбор (осознанное решение v1: без авто-replay).
+
+ Метрики: ingestd и consumerd экспортируют Prometheus на metrics_port
+ :9090 (в П0-каркасе эндпоинт появится на П24 — это норма, не дыра).
+
+================================================================================
+EOF
+
+wc -l docs/eventpipe-architecture.txt
+cat docs/eventpipe-architecture.txt

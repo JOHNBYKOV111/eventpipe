@@ -1,0 +1,15 @@
+# Тулчейн proto (нужен для П1 — проверяем прямо сейчас)
+protoc --version
+protoc-gen-go --version
+protoc-gen-go-grpc --version
+
+# Линтер
+golangci-lint --version
+make lint
+
+# Стенд
+make up
+docker compose ps
+
+# Итоговый зелёный прогон
+make test

@@ -1,0 +1,92 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Актуальный коммит перебивает старый: не гоняем лишние дубли на быстрых пуше
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # Если тест однажды повиснет мимо наших дедлайнов — джоба умрёт сама, не съев минуты
+    timeout-minutes: 30
+    services:
+      kafka:
+        image: apache/kafka:4.0.0
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd "kafka-broker-api-versions --bootstrap-server localhost:9092"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+          --health-start-period 20s
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: eventpipe
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d eventpipe"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      TEST_KAFKA_BROKERS: localhost:9092
+      # Хаос-сценарии на push не гоняем: guard увидит пустую переменную и пропустит их
+      TEST_TOXIPROXY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: true
+      - name: lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          args: --timeout 5m
+      # Belt-and-suspenders: services: не гарантирует готовность kafka к началу шагов,
+      # поэтому после healthcheck ждём портом с дедлайном — тот же паттерн, что в chaos.sh
+      - name: wait for kafka
+        run: |
+          for i in $(seq 1 30); do
+            if (echo > /dev/tcp/localhost/9092) 2>/dev/null; then
+              echo "kafka up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "kafka not ready after 60s"; exit 1
+      - name: test (real services, race)
+        run: go test -race -shuffle=on -count=1 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [test]   # не собираем битое: образ строится только на зелёные тесты
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build -t eventpipe:ci .
