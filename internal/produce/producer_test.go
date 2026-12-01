@@ -12,7 +12,7 @@
 // тест перестаёт проверять реальный кластер (acks=all, idempotence, метаданные).
 //
 // П5: добавлены тесты ретрай-поведения, не требующие брокера —
-// валидационные ошибки не ретраятся, мёртвый брокер даёт ошибку
+// валидационные ошибки не ретраются, мёртвый брокер даёт ошибку
 // за ограниченное время.
 package produce
 
@@ -120,6 +120,31 @@ func waitForBroker(t *testing.T, admin *kadm.Client) {
 	}
 }
 
+// waitForTopic ждёт, пока топик появится в метаданных кластера. CreateTopic
+// возвращает успех когда контроллер принял запрос, но метаданные могут не
+// успеть распространиться по всем брокерам — без ожидания первый Publish
+// получает UNKNOWN_TOPIC_OR_PARTITION.
+func waitForTopic(t *testing.T, admin *kadm.Client, topic string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testPollTimeout)
+	defer cancel()
+	for {
+		topics, err := admin.ListTopics(ctx)
+		if err == nil {
+			for _, lt := range topics {
+				if lt.Topic == topic && lt.Err == nil {
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("топик %s не появился в метаданных за %v", topic, testPollTimeout)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // newTestTopic создаёт изолированный топик с уникальным именем: run ID
 // защищает от коллизий параллельных прогонов и мусора прошлых запусков.
 // Возвращает cleanup: удаляем топик, чтобы не копить мусор в кластере.
@@ -137,6 +162,13 @@ func newTestTopic(t *testing.T, admin *kadm.Client) string {
 	if resp.Err != nil {
 		t.Fatalf("создание топика %s: %v", topic, resp.Err)
 	}
+
+	// Ждём распространения метаданных о топике по всем брокерам.
+	// Без этого первый Publish получает UNKNOWN_TOPIC_OR_PARTITION:
+	// контроллер принял топик, но брокер, к которому подключился продюсер,
+	// ещё не обновил свой кэш метаданных.
+	waitForTopic(t, admin, topic)
+
 	t.Cleanup(func() {
 		dctx, dcancel := context.WithTimeout(context.Background(), testPollTimeout)
 		defer dcancel()

@@ -161,6 +161,10 @@ func TestChaos_Publish_RecoversDuringRetries(t *testing.T) {
 
 	cutConnection(t, proxy)
 
+	// Даём время токсикам примениться к TCP-соединению: без этой паузы
+	// следующий ProduceRequest может проскочить до применения timeout-токсика.
+	time.Sleep(1 * time.Second)
+
 	const src = "chaos-src"
 	const evID = "evt-chaos-recover"
 	payload := []byte(`{"type":"chaos_probe"}`)
@@ -238,6 +242,13 @@ func TestChaos_Publish_EstablishedConnectionBreak(t *testing.T) {
 	// 2) Рвём связь: Publish обязан вернуть ошибку за ограниченное время
 	// (fail-closed, без зависания).
 	cutConnection(t, proxy)
+
+	// Даём время токсикам примениться к установленному TCP-соединению.
+	// Без этой паузы следующий ProduceRequest может проскочить в окно
+	// между cutConnection и реальным применением timeout-токсика к сокету,
+	// и клиент получит успешный ack вместо ошибки.
+	time.Sleep(1 * time.Second)
+
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel2()
 	if err := p.Publish(ctx2, "chaos-src", "evt-during-outage", []byte(`{"seq":1}`)); err == nil {
