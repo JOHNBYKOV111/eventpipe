@@ -107,7 +107,7 @@ func NewProducer(cfg config.Kafka) (*Producer, error) {
 		Base:     publishBase,
 		Max:      publishMax,
 		Jitter:   publishJitter,
-		Rand:     rand.New(rand.NewSource(time.Now().UnixNano())),
+		Rand:     rand.New(rand.NewSource(time.Now().UnixNano())), //nolint:gosec // джиттер ретраев, крипто-стойкость не нужна
 	}
 	policy, err := retry.NewPolicy(backoff, isNetRetriable)
 	if err != nil {
