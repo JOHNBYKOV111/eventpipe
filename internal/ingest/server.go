@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -31,8 +30,6 @@ const maxRequestIDBytes = 128
 // доступность Kafka подключим в П8, как отмечено в контракте.
 type Server struct {
 	eventpipev1.UnimplementedEventPipeServer
-	// seq — заглушка оффсетов до подключения Kafka (монотонный счётчик).
-	seq atomic.Int64
 }
 
 // New создаёт сервис.

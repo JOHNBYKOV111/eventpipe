@@ -41,7 +41,7 @@ func TestNext_JitterBounds(t *testing.T) {
 		Base:     base,
 		Max:      max,
 		Jitter:   0.3,
-		Rand:     rand.New(rand.NewSource(1)),
+		Rand:     rand.New(rand.NewSource(1)), //nolint:gosec // детерминированный seed для теста
 	}
 	for attempt := uint(0); attempt < 10; attempt++ {
 		// Рост без джиттера: min(Base * 2^attempt, Max).
@@ -70,7 +70,7 @@ func TestNext_JitterRespectsMax(t *testing.T) {
 		Base:     time.Second,
 		Max:      time.Second,
 		Jitter:   0.5,
-		Rand:     rand.New(rand.NewSource(7)),
+		Rand:     rand.New(rand.NewSource(7)), //nolint:gosec // детерминированный seed для теста
 	}
 	for i := 0; i < 100; i++ {
 		if got := b.Next(0); got > time.Second {
@@ -87,7 +87,7 @@ func TestNext_JitterDeterministic(t *testing.T) {
 			Base:     time.Second,
 			Max:      10 * time.Second,
 			Jitter:   0.3,
-			Rand:     rand.New(rand.NewSource(42)),
+			Rand:     rand.New(rand.NewSource(42)), //nolint:gosec // детерминированный seed для теста
 		}
 		out := make([]time.Duration, 0, 5)
 		for attempt := uint(0); attempt < 5; attempt++ {
@@ -118,7 +118,7 @@ func TestNext_ZeroJitterIgnored(t *testing.T) {
 		Base:     100 * time.Millisecond,
 		Max:      time.Second,
 		Jitter:   0,
-		Rand:     rand.New(rand.NewSource(1)),
+		Rand:     rand.New(rand.NewSource(1)), //nolint:gosec // детерминированный seed для теста
 	}
 	for attempt := uint(0); attempt < 4; attempt++ {
 		want := min(100*time.Millisecond<<attempt, time.Second)

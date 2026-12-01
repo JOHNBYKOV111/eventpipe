@@ -42,9 +42,10 @@ var (
 // валидность JSON в payload. Используется до распаковки в Event.
 func ValidateJSON(raw []byte) error {
 	var ev struct {
-		ID      string          `json:"id"`
-		Type    string          `json:"type"`
-		Payload json.RawMessage `json:"payload"`
+		ID       string            `json:"id"`
+		Type     string            `json:"type"`
+		Payload  json.RawMessage   `json:"payload"`
+		Metadata map[string]string `json:"metadata"`
 	}
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return fmt.Errorf("%w: %v", ErrBadPayloadJSON, err)
@@ -55,7 +56,10 @@ func ValidateJSON(raw []byte) error {
 	if err := validateType(ev.Type); err != nil {
 		return err
 	}
-	return validatePayload(ev.Payload)
+	if err := validatePayload(ev.Payload); err != nil {
+		return err
+	}
+	return validateMetadata(ev.Metadata)
 }
 
 // ValidateEvent — та же проверка для уже распакованного Event (путь gRPC).

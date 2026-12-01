@@ -37,6 +37,8 @@ const (
 // newAuthServer поднимает реальный gRPC-сервер с цепочкой интерсепторов
 // ровно так, как это делает main.go: auth первым, затем остальные.
 // Возвращает клиентское соединение и функцию очистки.
+//
+//nolint:unparam // devKey всегда testDevKey, но оставляем для гибкости тестов
 func newAuthServer(t *testing.T, devKey string) (*grpc.ClientConn, func()) {
 	t.Helper()
 
@@ -62,12 +64,13 @@ func newAuthServer(t *testing.T, devKey string) (*grpc.ClientConn, func()) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), dialWait)
 	defer cancel()
+	//nolint:staticcheck // DialContext и WithBlock deprecated, но нужны для bufconn
 	conn, err := grpc.DialContext(ctx, "bufconn-test",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)
 		}),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
+		grpc.WithBlock(), //nolint:staticcheck
 	)
 	if err != nil {
 		srv.Stop()
@@ -253,7 +256,7 @@ func readFileSelf(t *testing.T) (string, error) {
 		return "", fmt.Errorf("runtime.Caller: не удалось получить путь к файлу")
 	}
 	dir := filepath.Dir(thisFile)
-	src, err := os.ReadFile(filepath.Join(dir, "interceptor_auth.go"))
+	src, err := os.ReadFile(filepath.Join(dir, "interceptor_auth.go")) //nolint:gosec // контролируемый путь
 	if err != nil {
 		return "", err
 	}

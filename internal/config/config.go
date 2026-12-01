@@ -57,7 +57,7 @@ type Producer struct {
 
 	// Retry — ретрай-политика публикации (П5): сетевые ошибки повторяются
 	// с экспоненциальным бэкапом и джиттером; валидационные и контекстные
-	// ошибки не ретраятся. Джиттер — доля отклонения от базы: 0.3 значит
+	// ошибки не ретраются. Джиттер — доля отклонения от базы: 0.3 значит
 	// [0.7x; 1.3x]. Верхняя граница открыта (>= 1 убило бы монотонность
 	// роста), нижняя — 0: без джиттера.
 	Retry ProducerRetry `yaml:"retry" env:"RETRY"`
@@ -125,8 +125,10 @@ func Default() Config {
 			},
 		},
 		Postgres: Postgres{
-			DSN:        "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable", //nolint:gosec // dev-дефолт, локальная БД без секретов
-			MigrateDSN: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable",     //nolint:gosec // dev-дефолт, локальная БД без секретов
+			//nolint:gosec // dev-дефолт, локальная БД без секретов
+			DSN: "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable",
+			//nolint:gosec // dev-дефолт, локальная БД без секретов
+			MigrateDSN: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable",
 			MaxConns:   20,
 		},
 		Redis: Redis{
@@ -151,7 +153,8 @@ func Load(path string) (Config, error) {
 	cfg := Default()
 
 	if path != "" {
-		data, err := os.ReadFile(path) //nolint:gosec // путь из конфига — это и есть загрузка конфига
+		//nolint:gosec // путь из конфига — это и есть загрузка конфига
+		data, err := os.ReadFile(path)
 		if err != nil {
 			return Config{}, fmt.Errorf("config: read %s: %w", path, err)
 		}
