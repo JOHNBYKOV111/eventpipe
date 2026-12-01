@@ -68,6 +68,7 @@ jobs:
       - name: lint
         uses: golangci/golangci-lint-action@v6
         with:
+          version: latest
           args: --timeout 5m
       # Belt-and-suspenders: services: не гарантирует готовность kafka к началу шагов,
       # поэтому после healthcheck ждём портом с дедлайном — тот же паттерн, что в chaos.sh
