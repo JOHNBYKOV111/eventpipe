@@ -112,14 +112,15 @@ func createKafkaProxy(t *testing.T, client *toxiproxyclient.Client) *toxiproxycl
 	return proxy
 }
 
-// cutConnection включает токсики timeout в ОБА направления:
+// cutConnection включает токсики close в ОБА направления:
 // upstream (клиент → брокер) и downstream (брокер → клиент).
-// Тип токсика для обрыва связи в toxiproxy называется "timeout", а не "down":
-// API принимает только "timeout" (проверено: "down" даёт HTTP 400).
+// Тип токсика "close" немедленно рвёт TCP-соединения (RST), в отличие от
+// "timeout", который только блокирует данные на существующем соединении
+// и может пропустить Publish через уже установленный сокет.
 func cutConnection(t *testing.T, proxy *toxiproxyclient.Proxy) {
 	t.Helper()
 	for _, dir := range []string{"upstream", "downstream"} {
-		_, err := proxy.AddToxic("down-"+dir, "timeout", dir, 1.0, toxiproxyclient.Attributes{})
+		_, err := proxy.AddToxic("down-"+dir, "close", dir, 1.0, toxiproxyclient.Attributes{})
 		if err != nil {
 			t.Fatalf("включение токсика down-%s: %v", dir, err)
 		}
@@ -161,9 +162,9 @@ func TestChaos_Publish_RecoversDuringRetries(t *testing.T) {
 
 	cutConnection(t, proxy)
 
-	// Даём время токсикам примениться к TCP-соединению: без этой паузы
-	// следующий ProduceRequest может проскочить до применения timeout-токсика.
-	time.Sleep(1 * time.Second)
+	// Даём время токсикам примениться: close рвёт соединения немедленно,
+	// но нужно убедиться, что клиент заметил разрыв.
+	time.Sleep(500 * time.Millisecond)
 
 	const src = "chaos-src"
 	const evID = "evt-chaos-recover"
@@ -179,9 +180,6 @@ func TestChaos_Publish_RecoversDuringRetries(t *testing.T) {
 	}()
 
 	// Даём Publish войти в ретраи, затем восстанавливаем связь.
-	// Токсик timeout «зависает» соединение, а не рвёт его с RST, поэтому
-	// первая попытка выйдет по внутреннему таймауту franz-go — тест А
-	// может занять 5-15 секунд вместо 1.5s, это ожидаемо.
 	time.Sleep(1500 * time.Millisecond)
 	restoreConnection(t, proxy)
 	<-done
@@ -243,11 +241,10 @@ func TestChaos_Publish_EstablishedConnectionBreak(t *testing.T) {
 	// (fail-closed, без зависания).
 	cutConnection(t, proxy)
 
-	// Даём время токсикам примениться к установленному TCP-соединению.
-	// Без этой паузы следующий ProduceRequest может проскочить в окно
-	// между cutConnection и реальным применением timeout-токсика к сокету,
-	// и клиент получит успешный ack вместо ошибки.
-	time.Sleep(1 * time.Second)
+	// Даём время токсикам close разорвать установленные TCP-соединения.
+	// Без этой паузы следующий Publish может проскочить через буфер
+	// клиента до того, как клиент заметит разрыв.
+	time.Sleep(500 * time.Millisecond)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel2()
