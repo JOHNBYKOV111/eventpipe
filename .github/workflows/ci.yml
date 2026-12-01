@@ -52,7 +52,6 @@ jobs:
         ports:
           - 8474:8474
           - 19092:19092
-        # БЕЗ --health-cmd: в scratch-образе нет shell
 
     steps:
       - name: Checkout repository
@@ -75,17 +74,6 @@ jobs:
           done
           echo "❌ Toxiproxy не стартовал"
           exit 1
-
-      - name: Initialize Toxiproxy proxy
-        run: |
-          KAFKA_HOST=$(getent hosts kafka | awk '{print $1}')
-          [ -z "$KAFKA_HOST" ] && KAFKA_HOST="kafka"
-          
-          curl -sf -X POST http://localhost:8474/proxies \
-            -H "Content-Type: application/json" \
-            -d "{\"name\":\"kafka\",\"listen\":\"0.0.0.0:19092\",\"upstream\":\"${KAFKA_HOST}:9092\",\"enabled\":true}"
-          
-          echo "✅ Прокси настроен: localhost:19092 → kafka:9092"
 
       - name: Run linter
         uses: golangci/golangci-lint-action@v7
