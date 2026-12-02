@@ -112,28 +112,23 @@ func createKafkaProxy(t *testing.T, client *toxiproxyclient.Client) *toxiproxycl
 	return proxy
 }
 
-// cutConnection включает токсики timeout в ОБА направления:
-// upstream (клиент → брокер) и downstream (брокер → клиент).
-// Тип токсика для обрыва связи в toxiproxy называется "timeout", а не "down" или "close":
-// API принимает только поддерживаемые типы (timeout, latency, bandwidth, slicer, slow_close).
-// Проверено: "down" и "close" дают HTTP 400.
+// cutConnection полностью выключает прокси: рвёт все активные TCP-сессии
+// и закрывает порт 19092 (новые коннекты получают connection refused).
+// Это надёжнее чем timeout-токсик, потому что прокси гарантированно
+// перестаёт принимать трафик и не позволяет данным проскочить через буфер
+// клиента до того, как клиент заметит разрыв.
 func cutConnection(t *testing.T, proxy *toxiproxyclient.Proxy) {
 	t.Helper()
-	for _, dir := range []string{"upstream", "downstream"} {
-		_, err := proxy.AddToxic("down-"+dir, "timeout", dir, 1.0, toxiproxyclient.Attributes{})
-		if err != nil {
-			t.Fatalf("включение токсика down-%s: %v", dir, err)
-		}
+	if err := proxy.Disable(); err != nil {
+		t.Fatalf("отключение прокси %s: %v", proxy.Name, err)
 	}
 }
 
-// restoreConnection убирает оба токсика: связь восстанавливается целиком.
+// restoreConnection поднимает прокси обратно: порт 19092 снова принимает трафик.
 func restoreConnection(t *testing.T, proxy *toxiproxyclient.Proxy) {
 	t.Helper()
-	for _, dir := range []string{"upstream", "downstream"} {
-		if err := proxy.RemoveToxic("down-" + dir); err != nil {
-			t.Fatalf("снятие токсика down-%s: %v", dir, err)
-		}
+	if err := proxy.Enable(); err != nil {
+		t.Fatalf("включение прокси %s: %v", proxy.Name, err)
 	}
 }
 
@@ -162,11 +157,6 @@ func TestChaos_Publish_RecoversDuringRetries(t *testing.T) {
 
 	cutConnection(t, proxy)
 
-	// Даём время токсикам timeout примениться к установленному TCP-соединению.
-	// Без этой паузы следующий ProduceRequest может проскочить в окно между
-	// cutConnection и реальным применением токсика к сокету.
-	time.Sleep(500 * time.Millisecond)
-
 	const src = "chaos-src"
 	const evID = "evt-chaos-recover"
 	payload := []byte(`{"type":"chaos_probe"}`)
@@ -181,10 +171,11 @@ func TestChaos_Publish_RecoversDuringRetries(t *testing.T) {
 	}()
 
 	// Даём Publish войти в ретраи, затем восстанавливаем связь.
-	// Токсик timeout «зависает» соединение, а не рвёт его с RST, поэтому
-	// первая попытка выйдет по внутреннему таймауту franz-go — тест А
-	// может занять 5-15 секунд вместо 1.5s, это ожидаемо.
-	time.Sleep(1500 * time.Millisecond)
+	// С proxy.Disable() первая попытка мгновенно упрётся в connection refused
+	// и уйдёт в ретраи с бэкапом 200ms → 400ms → 800ms.
+	// 5 секунд хватит с запасом для 2-3 ретраев и успешной доставки
+	// после восстановления связи.
+	time.Sleep(5 * time.Second)
 	restoreConnection(t, proxy)
 	<-done
 
@@ -244,12 +235,6 @@ func TestChaos_Publish_EstablishedConnectionBreak(t *testing.T) {
 	// 2) Рвём связь: Publish обязан вернуть ошибку за ограниченное время
 	// (fail-closed, без зависания).
 	cutConnection(t, proxy)
-
-	// Даём время токсикам timeout примениться к установленному TCP-соединению.
-	// Без этой паузы следующий ProduceRequest может проскочить в окно между
-	// cutConnection и реальным применением токсика к сокету, и клиент
-	// получит успешный ack вместо ошибки.
-	time.Sleep(500 * time.Millisecond)
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel2()
