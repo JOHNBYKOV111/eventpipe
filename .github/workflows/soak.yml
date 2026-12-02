@@ -64,7 +64,7 @@ jobs:
           --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       TEST_KAFKA_BROKERS: localhost:9092
-      TEST_TOXIPROXY: localhost:8474
+      TEST_TOXIPROXY: http://localhost:8474
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -82,7 +82,7 @@ jobs:
           echo "kafka not ready after 60s"; exit 1
       # Повторения тестов через прокси — хаос ловит нестабильные места, одиночный прогон мог бы пропустить
       - name: chaos soak (repeat via toxiproxy)
-        run: go test -race -count=5 ./... -run 'Chaos|Toxi|Failover'
+        run: go test -race -tags=chaos -count=5 ./... -run 'Chaos|Toxi|Failover'
 
       - name: e2e pipeline
         run: go test -race -count=1 ./e2e/...

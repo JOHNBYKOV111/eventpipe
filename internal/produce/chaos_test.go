@@ -1,3 +1,5 @@
+//go:build chaos
+
 // Package produce — хаос-тесты П5: реальный брокер + toxiproxy между
 // продюсером и кластером.
 package produce
