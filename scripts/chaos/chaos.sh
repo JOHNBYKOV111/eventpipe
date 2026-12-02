@@ -32,7 +32,7 @@ echo ">>> прокси создан"
 
 echo ">>> ожидание готовности Kafka через toxiproxy"
 deadline=$((SECONDS + 120))
-until TEST_KAFKA_BROKERS=localhost:19092 go test -count=1 -run TestProducer_Ping ./internal/produce/ >/dev/null 2>&1; do
+until TEST_KAFKA_BROKERS=localhost:19092 go test -tags=chaos -count=1 -run TestProducer_Ping ./internal/produce/ >/dev/null 2>&1; do
   if [ $SECONDS -ge $deadline ]; then
     echo ">>> брокер не поднялся за 120s"
     exit 1
@@ -41,12 +41,7 @@ until TEST_KAFKA_BROKERS=localhost:19092 go test -count=1 -run TestProducer_Ping
 done
 echo ">>> брокер готов"
 
-echo ">>> тесты (кроме хаос)"
+echo ">>> хаос-тесты"
 TEST_KAFKA_BROKERS=localhost:19092 \
 TEST_TOXIPROXY=http://localhost:8474 \
-  go test -count=1 -race "$@" ./... -skip 'TestChaos'
-
-echo ">>> хаос-тесты (отдельно)"
-TEST_KAFKA_BROKERS=localhost:19092 \
-TEST_TOXIPROXY=http://localhost:8474 \
-  go test -count=1 -race -run TestChaos ./internal/produce/
+  go test -tags=chaos -count=1 -race "$@" ./internal/produce/
