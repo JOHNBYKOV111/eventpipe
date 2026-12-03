@@ -50,6 +50,12 @@ type Producer struct {
 	policy *retry.Policy
 }
 
+// Topic — топик, в который публикует продюсер (из config.Kafka).
+// Нужен тестам: readback читает тот же топик, что пишет продюсер.
+func (p *Producer) Topic() string {
+	return p.topic
+}
+
 // acksFromConfig маппит строку из конфига на настройку franz-go.
 // Неизвестное значение — ошибка, а не тихий дефолт: опечатка в YAML
 // должна ронять старт, а не менять гарантии доставки.
@@ -120,6 +126,12 @@ func NewProducer(cfg config.Kafka) (*Producer, error) {
 		kgo.RequiredAcks(acks),
 		kgo.RecordDeliveryTimeout(produceRequestTimeout),
 		kgo.MaxBufferedRecords(cfg.Producer.MaxBufferedRecords),
+		// Партиционер по ключу (source): same key → same partition,
+		// murmur2-совместимый (как дефолтный Java-партиционер Kafka;
+		// hasher nil = «partitions exactly how Kafka does»). Порядок
+		// событий внутри source сохраняется; дефолтный sticky-партиционер
+		// franz-go ключ игнорирует, и записи уходят в одну партицию.
+		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
 		// Fail-closed в «чёрной дыре» сети: без этой опции отправленная
 		// идемпотентная запись, чей ответ был проглочен сетью (toxiproxy
 		// timeout, тихий обрыв), не разрешается ни по ctx, ни по

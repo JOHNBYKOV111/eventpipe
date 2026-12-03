@@ -2,6 +2,7 @@
 // П0: флаги, slog, wiring, чистый старт/останов по SIGTERM.
 // П2: unary-интерсепторы recover + request-id, регистрация Health-сервиса.
 // П3: auth-интерсептор (Bearer epk-...), ключ из конфига, fail-fast на старте.
+// П8: продюсер + счётчик ep_ingested_total + obs-сервер (/metrics, /healthz).
 package main
 
 import (
@@ -18,8 +19,12 @@ import (
 
 	"github.com/johnbykov1989/eventpipe/internal/config"
 	"github.com/johnbykov1989/eventpipe/internal/ingest"
+	"github.com/johnbykov1989/eventpipe/internal/obs"
+	"github.com/johnbykov1989/eventpipe/internal/obs/health"
+	"github.com/johnbykov1989/eventpipe/internal/obs/metrics"
+	"github.com/johnbykov1989/eventpipe/internal/produce"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
+	grpchealth "google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 )
@@ -61,6 +66,17 @@ func run() error {
 		return fmt.Errorf("ingestd: auth: %w", err)
 	}
 
+	// П8: продюсер до поднятия listener — fail-fast: мёртвый брокер роняет
+	// старт (Ping внутри NewProducer), а не оставляет сервер живым
+	// с мёртвой Kafka.
+	producer, err := produce.NewProducer(cfg.Kafka)
+	if err != nil {
+		return fmt.Errorf("ingestd: producer: %w", err)
+	}
+
+	// П8: счётчик один на процесс: ingest инкрементирует, obs экспортирует.
+	counter := metrics.NewIngested()
+
 	// Правило 9: единственный источник отмены — контекст.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -86,13 +102,25 @@ func run() error {
 		),
 	)
 
+	// П8: obs-сервер на MetricsPort: /metrics (Prometheus) и /healthz
+	// с реальным ping продюсера. Дедлайн ping — дефолт ручки (3с).
+	obsSrv := obs.NewServer(cfg.MetricsPort, counter, health.NewHandler(producer, 0))
+	go func() {
+		if err := obsSrv.Run(ctx); err != nil {
+			logger.Error("ingestd: obs-сервер", "err", err)
+		}
+	}()
+	logger.Info("ingestd: obs-сервер поднят", "port", cfg.MetricsPort)
+
 	// П2: регистрация сервисов, которые раньше регистрировались только в тестах.
 	// Стандартный grpc.health.v1.Health + свой EventPipe.
-	healthServer := health.NewServer()
+	healthServer := grpchealth.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	grpc_health_v1.RegisterHealthServer(srv, healthServer)
 
-	ingest.New().Register(srv)
+	// П8: сервис с публикацией (П6) и счётчиком публикаций.
+	// Health-only New() остаётся в ingest для тестов.
+	ingest.NewWithProducer(producer).WithMetrics(counter).Register(srv)
 
 	// П3: reflection — чтобы grpcurl мог вызывать методы без -proto и
 	// -import-path: разыменование схемы идёт через сам сервер.
@@ -122,10 +150,14 @@ func run() error {
 	select {
 	case <-stopped:
 		logger.Info("ingestd: остановлен чисто")
-		return nil
 	case <-time.After(gracefulShutdownTimeout):
 		logger.Warn("ingestd: graceful shutdown не завершился, форсирую Stop")
 		srv.Stop()
-		return nil
 	}
+
+	// П8: продюсер закрываем после gRPC: in-flight PublishBatch должны
+	// получить acks=all, а не обрыв соединения на полпути.
+	producer.Close()
+	logger.Info("ingestd: продюсер закрыт")
+	return nil
 }

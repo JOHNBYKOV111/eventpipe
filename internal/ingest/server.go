@@ -18,6 +18,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	eventpipev1 "github.com/johnbykov1989/eventpipe/internal/eventpipev1"
+	"github.com/johnbykov1989/eventpipe/internal/obs/metrics"
+	"github.com/johnbykov1989/eventpipe/internal/produce"
 )
 
 // RequestIDMetadataKey — имя метадаты, в которой ходит request-id.
@@ -27,13 +29,34 @@ const RequestIDMetadataKey = "x-request-id"
 const maxRequestIDBytes = 128
 
 // Server — реализация сервиса EventPipe. Health пока статический;
-// доступность Kafka подключим в П8, как отмечено в контракте.
+// доступность Kafka подключена в П8 через obs-сервер: /healthz с реальным
+// ping продюсера живёт на MetricsPort, а не в gRPC-контракте.
 type Server struct {
 	eventpipev1.UnimplementedEventPipeServer
+
+	// svc — публикация (П6). nil в Health-only режиме (П2/П4):
+	// PublishBatch тогда fail-closed, а не паника.
+	svc *Service
 }
 
-// New создаёт сервис.
+// New создаёт сервис — режим Health-only, как раньше.
 func New() *Server { return &Server{} }
+
+// NewWithProducer создаёт сервис с публикацией (П6).
+// Продюсер сконфигурирован из config.Kafka (П4), fail-fast прошёл в NewProducer.
+func NewWithProducer(p *produce.Producer) *Server {
+	return &Server{svc: NewService(p)}
+}
+
+// WithMetrics подключает счётчик публикаций (П8) к внутреннему Service.
+// Возвращает тот же *Server — для цепочки в wiring. В Health-only режиме
+// (svc == nil) метод корректен: счётчику просто некуда подключиться.
+func (s *Server) WithMetrics(c *metrics.IngestedCounter) *Server {
+	if s.svc != nil {
+		s.svc.WithMetrics(c)
+	}
+	return s
+}
 
 // Register регистрирует сервис на gRPC-сервере.
 func (s *Server) Register(g *grpc.Server) {
@@ -48,6 +71,19 @@ func (s *Server) Health(
 	return &eventpipev1.HealthCheckResponse{
 		Status: eventpipev1.HealthCheckResponse_SERVING,
 	}, nil
+}
+
+// PublishBatch — делегация в Service. Один сервис EventPipe на один
+// grpc.Server: RegisterEventPipeServer нельзя звать дважды, поэтому
+// Service живёт внутри Server, а не регистрируется рядом.
+func (s *Server) PublishBatch(
+	ctx context.Context,
+	req *eventpipev1.PublishBatchRequest,
+) (*eventpipev1.PublishBatchResponse, error) {
+	if s.svc == nil {
+		return nil, status.Error(codes.Internal, "publish not configured")
+	}
+	return s.svc.PublishBatch(ctx, req)
 }
 
 // NewGRPCServer собирает gRPC-сервер с полной цепочкой интерсепторов.

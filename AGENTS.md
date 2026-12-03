@@ -44,3 +44,41 @@
 
 grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 Формула глубины DLQ: HW − LW. Формулировка DLQ: «осознанное решение v1».
+
+## П14 — e2e-конвейер (закрыт)
+
+- **Wire-формат событий — JSON-обёртка** (produce.eventsJSON):
+  `{"id","type","payload","metadata"}`. Consume декодирует `json.Unmarshal`
+  в `wireEvent`; proto v1 не меняется (двойное декодирование и перенос
+  source в proto отклонены).
+- **Source — ключ партиции**: produce кладёт `Key=[]byte(source)`; consume
+  извлекает source из `r.Key`. Пустой ключ — poison (fail-closed, как в
+  produce). Заголовок `event_id` для decode не обязателен: id берётся из
+  JSON.
+- **occurred_at на проводе отсутствует (ограничение v1)**: в БД пишется
+  NULL до появления поля в proto/wire. Обратная совместимость не ломается
+  (колонка nullable).
+- **Обработчик consume — `[]Consumed{Source string; Event *eventpipev1.Event}`**;
+  шов к хранилищу — `StoreBatcher` (удовлетворяется `repo.NewBatcher` без
+  адаптеров); валидация не дублируется — только в `repo.UpsertEvents`.
+- **consumerd**: миграции + пул до старта консюмера (fail-fast);
+  `CommitOnClose=true` — финальный коммит при чистой остановке.
+- **Изоляция тестов**: e2e — `TestConsumePipeline_E2E` (10 событий →
+  polling БД с дедлайном 2s, совпадение 1:1); процессный —
+  `TestConsumerd_ConsumeToPostgres` (реальный бинарник, env-изоляция
+  `EVENTPIPE_*`, дедлайн 30s, чистый SIGTERM). Процессному тесту нужны
+  ОБА DSN (`EVENTPIPE_POSTGRES_DSN` и `EVENTPIPE_POSTGRES_MIGRATE_DSN`) —
+  без migrate-DSN миграции уходят в public. В тестовых публикациях id
+  событий генерируются от того же run ID, по которому polling ищет в БД —
+  разнобой таймстампов даёт ложные нули.
+- **Smoke-скрипт**: `scripts/dev/e2e_smoke.sh` — 10 событий grpcurl →
+  psql polling 2s.
+
+## Долги (не забыть)
+
+- Периодический коммитер офсетов в consume + секция `kafka.consumer` в
+  конфиге (сейчас — только финальный коммит при остановке).
+- README-абзац о дубликатах (П12, отложен).
+- Тесты П13 (consume) перезаписаны на wire-JSON + `Key=source` — при
+  ревью сверять семантику (доставка/ределивери до/после коммита), она
+  сохранена.

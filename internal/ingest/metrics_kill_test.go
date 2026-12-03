@@ -88,7 +88,7 @@ func TestMetrics_KillBroker(t *testing.T) {
 	// брокер анонсирует localhost:19092, поэтому docker exec изнутри
 	// контейнера не работает — AdminClient там стучится в несуществующий
 	// порт. С хоста анонс совпадает с адресом прокси, круг замыкается.
-	testkit.CreateTopic(context.Background(), t, []string{brokers}, "metrics-kill")
+	testkit.CreateTopic(context.Background(), t, []string{brokers}, "metrics-kill", 1)
 
 	// Брокер обязан жить на входе: зелёный результат на мёртвом окружении —
 	// не результат, а пропущенный тест.

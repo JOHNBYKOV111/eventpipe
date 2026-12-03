@@ -15,7 +15,7 @@ $COMPOSE up -d
 
 echo ">>> ожидание готовности API toxiproxy"
 deadline=$((SECONDS + 60))
-until curl -sf http://localhost:8474/proxies >/dev/null 2>&1; do
+until curl -sf http://localhost:8475/proxies >/dev/null 2>&1; do
   if [ $SECONDS -ge $deadline ]; then
     echo ">>> toxiproxy API не ответил за 60s"
     exit 1
@@ -25,7 +25,7 @@ done
 echo ">>> toxiproxy готов"
 
 echo ">>> создание прокси до брокера (19092 → kafka:9092)"
-curl -sf -X POST http://localhost:8474/proxies \
+curl -sf -X POST http://localhost:8475/proxies \
   -d '{"name":"eventpipe-kafka-test","listen":"0.0.0.0:19092","upstream":"kafka:9092"}' \
   -o /dev/null
 echo ">>> прокси создан"
@@ -43,5 +43,10 @@ echo ">>> брокер готов"
 
 echo ">>> хаос-тесты"
 TEST_KAFKA_BROKERS=localhost:19092 \
-TEST_TOXIPROXY=http://localhost:8474 \
+TEST_TOXIPROXY=http://localhost:8475 \
   go test -tags=chaos -count=1 -race "$@" ./internal/produce/
+
+echo ">>> kill-тест наблюдаемости (П8)"
+TEST_KAFKA_BROKERS=localhost:19092 \
+TEST_KAFKA_CONTAINER=eventpipe-kafka-chaos \
+  go test -tags=chaos -count=1 ./internal/ingest/ -run TestMetrics_KillBroker -v

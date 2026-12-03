@@ -39,10 +39,10 @@ services:
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.11.0
-    container_name: eventpipe-toxiproxy
+    container_name: eventpipe-toxiproxy-chaos
     command: ["-host=0.0.0.0", "-port=8474"]
     ports:
-      - "8474:8474"   # API для тестов: создание прокси и токсиков
+      - "8475:8474"   # API для тестов: создание прокси и токсиков
       - "19092:19092" # сам прокси-порт до kafka:9092
     depends_on:
       kafka:
