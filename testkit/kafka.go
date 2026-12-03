@@ -69,6 +69,7 @@ func CreateTopic(ctx context.Context, t *testing.T, brokers []string, topic stri
 	admin := kadm.NewClient(cl)
 	ctxCreate, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	//nolint:gosec // partitions >= 1 (validated выше) и ограничено тестовым дефолтом проекта
 	_, err = admin.CreateTopics(ctxCreate, int32(partitions), 1, nil, topic)
 	require.NoError(t, err, "создание топика %s", topic)
 

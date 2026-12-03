@@ -23,7 +23,10 @@ func NewPool(ctx context.Context, dsn string, maxConns int) (*pgxpool.Pool, erro
 		return nil, fmt.Errorf("store: pgxpool.ParseConfig: %w", err)
 	}
 	if maxConns > 0 {
-		cfg.MaxConns = int32(maxConns)
+		// Размер пула соединений — конфигурационный параметр, а не
+		// вычисленное значение: переполнение int32 в реальных конфигурациях
+		// недостижимо (pgxpool сам режет разумными потолками), gosec шумит.
+		cfg.MaxConns = int32(maxConns) //nolint:gosec // размер пула, практически << MaxInt32
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

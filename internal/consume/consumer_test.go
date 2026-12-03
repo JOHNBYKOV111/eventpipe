@@ -147,10 +147,11 @@ func runConsumer(t *testing.T, brokers []string, topic, group string, col *colle
 	return r
 }
 
-// waitUntil — polling с дедлайном (правило AGENTS.md).
-func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+// waitUntil — polling с дедлайном (правило AGENTS.md). Таймаут не параметр:
+// все вызовы ждут доставки событий, дедлайн один — deliveryDeadline.
+func waitUntil(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	late := time.Now().Add(timeout)
+	late := time.Now().Add(deliveryDeadline)
 	for time.Now().Before(late) {
 		if cond() {
 			return
@@ -175,7 +176,7 @@ func TestConsume_DeliversAll(t *testing.T) {
 
 	var col collector
 	runConsumer(t, bs, topic, uniqueName("g-deliver"), &col, nil)
-	waitUntil(t, deliveryDeadline, func() bool { return len(col.got()) == len(ids) },
+	waitUntil(t, func() bool { return len(col.got()) == len(ids) },
 		"не все события дошли до обработчика")
 	require.ElementsMatch(t, ids, col.got())
 }
@@ -192,14 +193,14 @@ func TestConsume_RedeliveryBeforeCommit(t *testing.T) {
 
 	var first, second collector
 	r1 := runConsumer(t, bs, topic, group, &first, nil)
-	waitUntil(t, deliveryDeadline, func() bool { return len(first.got()) == len(ids) },
+	waitUntil(t, func() bool { return len(first.got()) == len(ids) },
 		"первый запуск: не все события дошли")
 	r1.stop(t) // без коммита: CommitInterval=0, CommitOnClose=false
 
 	r2 := runConsumer(t, bs, topic, group, &second, nil)
-	waitUntil(t, deliveryDeadline, func() bool { return r2.c.AssignedPartitions() > 0 },
+	waitUntil(t, func() bool { return r2.c.AssignedPartitions() > 0 },
 		"потребитель не получил партиции")
-	waitUntil(t, deliveryDeadline, func() bool { return len(second.got()) == len(ids) },
+	waitUntil(t, func() bool { return len(second.got()) == len(ids) },
 		"после рестарта до коммита события не дошли повторно")
 	require.ElementsMatch(t, ids, second.got())
 }
@@ -218,12 +219,12 @@ func TestConsume_NoRedeliveryAfterCommit(t *testing.T) {
 	r1 := runConsumer(t, bs, topic, group, &first, func(o *consume.Options) {
 		o.CommitOnClose = true // финальный коммит в Close
 	})
-	waitUntil(t, deliveryDeadline, func() bool { return len(first.got()) == len(ids) },
+	waitUntil(t, func() bool { return len(first.got()) == len(ids) },
 		"первый запуск: не все события дошли")
 	r1.stop(t) // CommitOnClose: CommitOffsetsSync до leave group
 
 	r2 := runConsumer(t, bs, topic, group, &second, nil)
-	waitUntil(t, deliveryDeadline, func() bool { return r2.c.AssignedPartitions() > 0 },
+	waitUntil(t, func() bool { return r2.c.AssignedPartitions() > 0 },
 		"потребитель после коммита не получил партиции")
 	time.Sleep(quietWindow) // окно тишины: ничего не должно доехать
 	require.Empty(t, second.got(),

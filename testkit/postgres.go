@@ -21,6 +21,8 @@ import (
 // config.Default().Postgres.DSN. Если Postgres не поднят, реальный dial
 // даст понятную ошибку подключения — как у Kafka-тестов ingest, без
 // отдельного guard'а.
+//
+//nolint:gosec // G101: это не секрет — публичный дефолт локального тестового стенда из docker-compose, в CI те же значения
 const defaultDSN = "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
 
 // Postgres — дескриптор изолированного Postgres-стенда тест-сессии.

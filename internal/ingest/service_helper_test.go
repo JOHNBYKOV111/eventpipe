@@ -60,7 +60,7 @@ func startIngestWithKafka(t *testing.T) (eventpipev1.EventPipeClient, string, fu
 	}), "gRPC-сервер не поднялся")
 
 	return client, topic, func() {
-		conn.Close()
+		_ = conn.Close()
 		srv.GracefulStop()
 		prod.Close()
 	}

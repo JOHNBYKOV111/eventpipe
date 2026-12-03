@@ -40,7 +40,7 @@ func (*SourceHashPartitioner) Partition(topic string, numPartitions int32, rec *
 	if rec != nil {
 		key = rec.Key
 	}
-	return int32(sourceHash(key) % uint32(numPartitions))
+	return int32(sourceHash(key) % uint32(numPartitions)) //nolint:gosec // результат < numPartitions (uint32), переполнения нет
 }
 
 // KafkaPartitioner — партиционер для продюсера (kgo.NewClient,
@@ -59,6 +59,6 @@ func KafkaPartitioner() kgo.Partitioner {
 // привязаны к расположению данных).
 func sourceHash(key []byte) uint32 {
 	h := fnv.New32a()
-	h.Write(key) // nil/пустой ключ: offset basis — константа, безопасно
+	_, _ = h.Write(key) // nil/пустой ключ: offset basis — константа, безопасно
 	return h.Sum32()
 }

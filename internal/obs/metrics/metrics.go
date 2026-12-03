@@ -38,12 +38,14 @@ func (c *IngestedCounter) Snapshot() (ok, err int64) {
 }
 
 // WritePrometheus — экспорт в текстовом формате exposition (0.0.4).
+// Ошибки записи игнорируются осознанно: w — HTTP-ответ скрейперу, который
+// может закрыть соединение; ошибка записи не влияет на содержимое счётчика.
 func (c *IngestedCounter) WritePrometheus(w io.Writer) {
 	ok, err := c.Snapshot()
-	fmt.Fprint(w, "# HELP ep_ingested_total Число событий, принятых ingestd, по итогу публикации.\n")
-	fmt.Fprint(w, "# TYPE ep_ingested_total counter\n")
-	fmt.Fprintf(w, "ep_ingested_total{status=%q} %d\n", StatusOK, ok)
-	fmt.Fprintf(w, "ep_ingested_total{status=%q} %d\n", StatusErr, err)
+	_, _ = fmt.Fprint(w, "# HELP ep_ingested_total Число событий, принятых ingestd, по итогу публикации.\n")
+	_, _ = fmt.Fprint(w, "# TYPE ep_ingested_total counter\n")
+	_, _ = fmt.Fprintf(w, "ep_ingested_total{status=%q} %d\n", StatusOK, ok)
+	_, _ = fmt.Fprintf(w, "ep_ingested_total{status=%q} %d\n", StatusErr, err)
 }
 
 // Handler — HTTP-хендлер /metrics: отдаёт счётчик скрейперу Prometheus.

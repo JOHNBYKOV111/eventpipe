@@ -30,7 +30,7 @@ func (s staticChecker) Ping(context.Context) error { return s.err }
 // ephemeral-порт иначе нельзя: Addr ":0" не сообщает выбранный порт.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", ":0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
@@ -39,7 +39,9 @@ func freePort(t *testing.T) int {
 // startServer поднимает Server в горутине и ждёт готовности опросом
 // /metrics: Bind-окно маленькое, но без ожидания первый HTTP-запрос
 // может прийти в ListenAndServe раньше, чем он начал слушать.
-func startServer(t *testing.T, port int, c *metrics.IngestedCounter, h *health.Handler) *Server {
+// Возвращаемое значение никому не нужно (тесты работают через HTTP),
+// поэтому функция ничего не возвращает — unparam чист.
+func startServer(t *testing.T, port int, c *metrics.IngestedCounter, h *health.Handler) {
 	t.Helper()
 	srv := NewServer(port, c, h)
 	go func() { _ = srv.Run(context.Background()) }()
@@ -52,7 +54,6 @@ func startServer(t *testing.T, port int, c *metrics.IngestedCounter, h *health.H
 		defer resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	}, 3*time.Second, 20*time.Millisecond, "сервер не поднялся на порту %d", port)
-	return srv
 }
 
 // TestNewServer_ServesBothEndpoints — обе ручки живы и отдают ожидаемое:
@@ -112,7 +113,7 @@ func TestRun_GracefulShutdown(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Run(ctx) }()
 
-	// Ждём готовности через сам порт, без HTTP: shutShutdown-тесту
+	// Ждём готовности через сам порт, без HTTP: shutdown-тесту
 	// достаточно факта, что слушатель начал принимать соединения.
 	require.Eventually(t, func() bool {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
@@ -136,7 +137,7 @@ func TestRun_GracefulShutdown(t *testing.T) {
 // вместо зависания или паники. fail-fast на старте — тот же принцип,
 // что у auth и продюсера в main.go.
 func TestRun_PortConflict(t *testing.T) {
-	l, err := net.Listen("tcp", ":0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer l.Close()
 	port := l.Addr().(*net.TCPAddr).Port
