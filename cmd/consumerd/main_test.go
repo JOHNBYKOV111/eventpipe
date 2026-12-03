@@ -242,11 +242,22 @@ func startProcess(t *testing.T, env []string) (*exec.Cmd, *os.File, *procLog) {
 }
 
 // TestSIGTERMCleanShutdown — канонический сценарий П0 для consumerd:
-// старт → стартовая строка в логе → SIGTERM → exit 0.
+// старт → стартовая строка в логе → SIGTERM → exit 0. Изоляция (правило 3):
+// процессу передаётся DSN изолированного Postgres-стенда testkit — без
+// него процесс мигрирует по дев-дефолту (55432), который в CI недоступен,
+// и падает с exit 1 до SIGTERM.
 func TestSIGTERMCleanShutdown(t *testing.T) {
 	t.Parallel()
 
-	cmd, pw, pl := startProcess(t, nil)
+	ctx := context.Background()
+	pg := testkit.NewPostgres(ctx, t)
+
+	env := []string{
+		"EVENTPIPE_POSTGRES_DSN=" + pg.MigrateDSN,
+		"EVENTPIPE_POSTGRES_MIGRATE_DSN=" + pg.MigrateDSN,
+	}
+
+	cmd, pw, pl := startProcess(t, env)
 
 	pl.waitStarted(t)
 

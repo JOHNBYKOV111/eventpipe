@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/johnbykov1989/eventpipe/internal/ingest"
+	"github.com/johnbykov1989/eventpipe/testkit"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -185,7 +186,9 @@ func waitRequestIDsInLog(t *testing.T, logs *syncBuffer) []string {
 }
 
 // TestSIGTERMCleanShutdown — канонический сценарий П0 для обоих процессов:
-// старт → готовность → SIGTERM → exit 0.
+// старт → готовность → SIGTERM → exit 0. consumerd получает DSN изолированного
+// Postgres-стенда testkit: без него процесс мигрирует по дев-дефолту (55432),
+// который в CI недоступен, и выходит с 1 до SIGTERM (правило 3 — изоляция).
 func TestSIGTERMCleanShutdown(t *testing.T) {
 	t.Parallel()
 
@@ -206,6 +209,13 @@ func TestSIGTERMCleanShutdown(t *testing.T) {
 
 			env := os.Environ()
 			var port int
+			if tt.pkg == "consumerd" {
+				pg := testkit.NewPostgres(context.Background(), t)
+				env = append(env,
+					"EVENTPIPE_POSTGRES_DSN="+pg.MigrateDSN,
+					"EVENTPIPE_POSTGRES_MIGRATE_DSN="+pg.MigrateDSN,
+				)
+			}
 			if tt.needsPort {
 				port = freePort(t)
 				env = append(env,
