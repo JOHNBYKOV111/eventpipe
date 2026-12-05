@@ -3,15 +3,21 @@
 // только после репликации на все in-sync реплики, а ретраи не порождают
 // дубликатов (брокер дедуплицирует по producer id + sequence).
 // П5: поверх доставки — ретрай-политика: сетевые ошибки (ECONNREFUSED на
-// docker stop, таймауты, обрывы) повторяются с экспоненциальным бэкапом
+// docker stop, таймауты, обрывы) повторяются с экспоненциальным backoff
 // и джиттером; валидационные ошибки и ошибки контекста не ретраются.
+// П18: ретрай-логика переезжает в internal/retry — produce задаёт только
+// константы политики и классификатор сетевых ошибок; формула NextBackoff
+// и оболочка Run — одна точка правды в retry.
+// П21: flush in-flight — последняя ступень graceful shutdown: буфер
+// клиента дожидается доставки по дедлайну владельца; недождавшиеся
+// записи не исчезают молча — Flush возвращает ошибку, владелец логирует
+// (at-least-once в БД гасит повторы, потеря не тишина).
 package produce
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
 	"time"
 
@@ -47,7 +53,7 @@ const (
 type Producer struct {
 	client *kgo.Client
 	topic  string
-	policy *retry.Policy
+	policy retry.Policy
 }
 
 // Topic — топик, в который публикует продюсер (из config.Kafka).
@@ -79,9 +85,10 @@ func acksFromConfig(s string) (kgo.Acks, error) {
 // Idempotent-запись в franz-go включена по умолчанию; она совместима
 // только с acks=all — несовместимые комбинации отсекаем здесь.
 //
-// Ретрай-политика собирается здесь же: Backoff fail-closed, поэтому
-// ошибка валидации NewPolicy (наши константы корректны всегда) — баг
-// пакета, а не конфигурации.
+// Ретрай-политика собирается из констант пакета (П18): формула и оболочка
+// живут в retry. Источник джиттера — пакетный rand: Publish зовётся из
+// конкурентных горутин gRPC, а пакетный rand потокобезопасен; личный
+// *rand.Rand на продюсер дал бы гонку под -race.
 func NewProducer(cfg config.Kafka) (*Producer, error) {
 	if len(cfg.Brokers) == 0 {
 		return nil, errors.New("produce: пустой список брокеров")
@@ -106,19 +113,9 @@ func NewProducer(cfg config.Kafka) (*Producer, error) {
 		return nil, fmt.Errorf("produce: idempotent требует acks=all, в конфиге %q", cfg.Producer.Acks)
 	}
 
-	// Джиттер с независимым источником энтропии: несколько продюсеров
-	// в процессе не должны синхронно биться по брокеру.
-	backoff := &retry.Backoff{
-		Attempts: publishAttempts,
-		Base:     publishBase,
-		Max:      publishMax,
-		Jitter:   publishJitter,
-		Rand:     rand.New(rand.NewSource(time.Now().UnixNano())), //nolint:gosec // джиттер ретраев, крипто-стойкость не нужна
-	}
-	policy, err := retry.NewPolicy(backoff, isNetRetriable)
-	if err != nil {
-		return nil, fmt.Errorf("produce: сборка ретрай-политики: %w", err)
-	}
+	policy := retry.NewPolicy(publishAttempts, publishBase, publishMax, publishJitter)
+	// Константы выше корректны всегда; Validate при первом Run — страховка
+	// на случай правки констант, fail-closed без тихого дефолта.
 
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
@@ -172,8 +169,8 @@ func (p *Producer) Ping(ctx context.Context) error {
 //
 // Ретраится только запись. Валидация — без попыток и без сна: пустой
 // source или eventID не станут корректнее от ожидания. Сетевые ошибки
-// повторяются по isNetRetriable с бэкапом; контекстное ожидание между
-// попытками уважает отмену.
+// повторяются по isNetRetriable с backoff по формуле retry.NextBackoff;
+// контекстное ожидание между попытками уважает отмену.
 func (p *Producer) Publish(ctx context.Context, source, eventID string, payload []byte) error {
 	if err := p.failClosed(); err != nil {
 		return err
@@ -216,14 +213,34 @@ func (p *Producer) Publish(ctx context.Context, source, eventID string, payload 
 		return err
 	}
 
-	if err := p.policy.Do(ctx, op); err != nil {
+	if err := p.policy.Run(ctx, op, isNetRetriable); err != nil {
 		return fmt.Errorf("produce: запись в топик %q: %w", p.topic, err)
 	}
 	return nil
 }
 
+// Flush (П21) — дожим in-flight: блокируется, пока все буферизованные
+// записи клиента не доставятся (или ctx не истечёт). Вызывать перед
+// Close в graceful shutdown основного сервиса, последней ступенью
+// (после дожима обработчика, коммита офсетов и закрытия pgxpool).
+// Дедлайн задаёт владелец процесса: flush дольше дедлайна — ошибка,
+// недоставленные записи не исчезают молча (владелец логирует; сбойная
+// доставка дальше по цепочке — забота at-least-once конвейера).
+// После успешного Flush буфер пуст, Close закрывает соединения без потерь.
+func (p *Producer) Flush(ctx context.Context) error {
+	if err := p.failClosed(); err != nil {
+		return err
+	}
+	if err := p.client.Flush(ctx); err != nil {
+		return fmt.Errorf("produce: flush in-flight: %w", err)
+	}
+	return nil
+}
+
 // Close ждёт завершения всех in-flight записей и закрывает соединения.
-// Вызывать из graceful shutdown основного сервиса.
+// Вызывать из graceful shutdown основного сервиса. Явный дожим буфера —
+// Flush (П21): Close без него закрывает соединения немедленно, и
+// не доставленные записи fail-аются молча.
 func (p *Producer) Close() {
 	if p == nil || p.client == nil {
 		return

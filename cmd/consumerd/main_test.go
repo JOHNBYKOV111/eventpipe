@@ -8,6 +8,11 @@
 // и пишет их в изолированную схему Postgres: 10 событий → polling в БД
 // с дедлайном → чистый SIGTERM. Изоляция через EVENTPIPE_* (правило 3):
 // свой топик, своя группа, своя схема — тест не зависит от дев-конфига.
+//
+// П17 (DoD): дедуп-фильтр в реальном процессе: идентичный дубликат
+// отбрасывается до Postgres (Redis жив), в БД ровно одна строка, метрика
+// ep_dedup_total{result="duplicate"} растёт — проверка через polling
+// фактического /metrics процесса.
 package main_test
 
 import (
@@ -15,6 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -241,6 +249,40 @@ func startProcess(t *testing.T, env []string) (*exec.Cmd, *os.File, *procLog) {
 	return cmd, pw, pl
 }
 
+// metricsText — polling фактического /metrics процесса с дедлайном
+// (правило 6): ошибки GET до готовности сервера не фатальны, повторяем.
+func metricsText(t *testing.T, port int, deadline time.Duration) string {
+	t.Helper()
+	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
+	start := time.Now()
+	for {
+		resp, err := http.Get(url) //nolint:gosec,noctx // тестовый GET к локальному серверу, тело читается и закрывается ниже
+		if err == nil {
+			body, rerr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rerr == nil {
+				return string(body)
+			}
+		}
+		if time.Since(start) >= deadline {
+			t.Fatalf("metrics %s не ответили за %v: %v", url, deadline, err)
+		}
+		time.Sleep(pollStep)
+	}
+}
+
+// freeMetricsPort — свободный порт для /metrics процесса: bind на :0,
+// закрыть, забрать номер. Конфликт с параллельными ingestd/consumerd в
+// дев-стенде исключён (правило 3 — изоляция).
+func freeMetricsPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
+}
+
 // TestSIGTERMCleanShutdown — канонический сценарий П0 для consumerd:
 // старт → стартовая строка в логе → SIGTERM → exit 0. Изоляция (правило 3):
 // процессу передаётся DSN изолированного Postgres-стенда testkit — без
@@ -274,6 +316,7 @@ func TestSIGTERMCleanShutdown(t *testing.T) {
 // Postgres. Изоляция через EVENTPIPE_*: свой топик, своя группа, своя
 // схема (run ID testkit). Миграции процесс выполняет сам — в тесте схема
 // только создаётся; polling терпит «таблицы ещё нет» до дедлайна.
+// П17: Redis передаётся явно — в CI дев-дефолт Redis недоступен.
 func TestConsumerd_ConsumeToPostgres(t *testing.T) {
 	t.Parallel()
 
@@ -297,6 +340,7 @@ func TestConsumerd_ConsumeToPostgres(t *testing.T) {
 		"EVENTPIPE_KAFKA_GROUP_ID=" + group,
 		"EVENTPIPE_POSTGRES_DSN=" + pg.MigrateDSN,
 		"EVENTPIPE_POSTGRES_MIGRATE_DSN=" + pg.MigrateDSN,
+		"EVENTPIPE_REDIS_ADDR=" + testkit.RedisAddr(t),
 	}
 	cmd, pw, pl := startProcess(t, env)
 
@@ -333,4 +377,90 @@ func TestConsumerd_ConsumeToPostgres(t *testing.T) {
 	}
 	assertCleanExit(t, cmd, pl)
 	_ = pw.Close()
+}
+
+// TestConsumerd_DedupDropsDuplicate — П17: реальный процесс с дедупом:
+// две записи с одним id → дедуп-фильтр отбрасывает дубликат до Postgres
+// (Redis жив), в БД ровно одна строка; ep_dedup_total{result="duplicate"}
+// подтверждает, что строка сохранилась именно благодаря дедупу, а не
+// только уникальному индексу. Чистый SIGTERM в конце.
+func TestConsumerd_DedupDropsDuplicate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	bs := brokersFor(t)
+	run := time.Now().UnixNano()
+	topic := fmt.Sprintf("events-consd-dedup-%d", run)
+	group := fmt.Sprintf("g-consd-dedup-%d", run)
+	testkit.CreateTopic(ctx, t, bs, topic, 1)
+
+	pg := testkit.NewPostgres(ctx, t)
+	metricsPort := freeMetricsPort(t)
+
+	env := []string{
+		"EVENTPIPE_KAFKA_BROKERS=" + strings.Join(bs, ","),
+		"EVENTPIPE_KAFKA_TOPIC=" + topic,
+		"EVENTPIPE_KAFKA_GROUP_ID=" + group,
+		"EVENTPIPE_POSTGRES_DSN=" + pg.MigrateDSN,
+		"EVENTPIPE_POSTGRES_MIGRATE_DSN=" + pg.MigrateDSN,
+		"EVENTPIPE_REDIS_ADDR=" + testkit.RedisAddr(t),
+		fmt.Sprintf("EVENTPIPE_METRICS_PORT=%d", metricsPort),
+	}
+	cmd, pw, pl := startProcess(t, env)
+
+	pl.waitStarted(t)
+
+	// Дубликат: одна и та же запись (тот же id) публикуется дважды
+	// реальным продюсером — обе доедут до консюмера.
+	dupID := fmt.Sprintf("consd-dup-%d", run)
+	{
+		cl, err := kgo.NewClient(kgo.SeedBrokers(bs...))
+		require.NoError(t, err)
+		rec := &kgo.Record{Topic: topic, Key: []byte(sourceType), Value: encodeRecord(t, dupID)}
+		require.NoError(t, cl.ProduceSync(ctx, rec, rec).FirstErr())
+		cl.Close()
+	}
+
+	// В БД ровно одна строка (polling до появления первой).
+	start := time.Now()
+	got := 0
+	for {
+		qerr := pg.Pool.QueryRow(ctx,
+			"SELECT count(*) FROM events WHERE id = $1", dupID).Scan(&got)
+		if qerr == nil && got == 1 {
+			break
+		}
+		if time.Since(start) >= deliveryDeadline {
+			pl.dump(t, "дубликат не дошёл")
+			t.Fatalf("за %v строка по id %s не появилась (got=%d, qerr=%v)",
+				deliveryDeadline, dupID, got, qerr)
+		}
+		time.Sleep(pollStep)
+	}
+
+	// Дедуп зафиксировал отбрасывание дубликата: дубликат не размножил
+	// строку (проверяем, что после доставки обеих записей строка одна).
+	time.Sleep(pollStep) // окно, чтобы вторая запись успела дойти до хендлера
+	body := metricsText(t, metricsPort, deliveryDeadline)
+	require.Contains(t, body, `ep_dedup_total{result="duplicate"} 1`,
+		"дедуп-фильтр процесса должен отбросить дубликат до хранилища")
+	require.Equal(t, 1, dbRowsByID(t, ctx, pg, dupID),
+		"в БД ровно одна строка по дубликату")
+
+	processAlive(t, cmd)
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM: %v", err)
+	}
+	assertCleanExit(t, cmd, pl)
+	_ = pw.Close()
+}
+
+// dbRowsByID — точный count(*) по id в изолированной схеме.
+func dbRowsByID(t *testing.T, ctx context.Context, pg *testkit.Postgres, id string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, pg.Pool.QueryRow(ctx,
+		"SELECT count(*) FROM events WHERE id = $1", id).Scan(&n))
+	return n
 }

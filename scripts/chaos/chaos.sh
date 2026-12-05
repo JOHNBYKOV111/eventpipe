@@ -46,6 +46,13 @@ TEST_KAFKA_BROKERS=localhost:19092 \
 TEST_TOXIPROXY=http://localhost:8475 \
   go test -tags=chaos -count=1 -race "$@" ./internal/produce/
 
+echo ">>> e2e reconnect: Kafka переподключился между батчами (П23)"
+TEST_KAFKA_BROKERS=localhost:19093 \
+EVENTPIPE_TOXIPROXY_ADDR=http://localhost:8475 \
+TEST_TOXI_TARGET=kafka:9092 \
+EVENTPIPE_TOXI_PORT=19093 \
+  go test -race -count=1 ./e2e/ -run TestPipeline_KafkaReconnect_BetweenBatches
+
 echo ">>> kill-тест наблюдаемости (П8)"
 TEST_KAFKA_BROKERS=localhost:19092 \
 TEST_KAFKA_CONTAINER=eventpipe-kafka-chaos \

@@ -1,5 +1,6 @@
 // П8: тесты счётчика ep_ingested_total. Правило 9: конкурентный инкремент
 // проверяется гонкой горутин — go test -race ловит атомарность без мьютекса.
+// П17: те же проверки для DedupCounter (ep_dedup_total, ep_dedup_failures_total).
 package metrics
 
 import (
@@ -10,7 +11,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/johnbykov1989/eventpipe/internal/consume"
 )
+
+// Компиляторная гарантия шва: реализация метрик consumerd удовлетворяет
+// интерфейсу дедуп-фильтра (правило 2 — расщепление). consume не зависит
+// от metrics, цикла нет.
+var _ consume.DedupMetrics = (*DedupCounter)(nil)
 
 // TestNewIngested_Zero фиксирует стартовое состояние: счётчик с нуля,
 // а не с единицы — Prometheus-семантика counter (первое событие = 1).
@@ -115,4 +123,91 @@ func TestConcurrentIncrements(t *testing.T) {
 	ok, err := c.Snapshot()
 	require.Equal(t, int64(n), ok)
 	require.Equal(t, int64(n), err)
+}
+
+// TestNewDedup_Zero — стартовое состояние DedupCounter: все три значения
+// с нуля (Prometheus-семантика counter).
+func TestNewDedup_Zero(t *testing.T) {
+	acquired, duplicate, failOpen := NewDedup().Snapshot()
+	require.Zero(t, acquired)
+	require.Zero(t, duplicate)
+	require.Zero(t, failOpen)
+}
+
+// TestDedupConstants — значения label result у ep_dedup_total не меняются
+// молча: дашборды завязаны на строки.
+func TestDedupConstants(t *testing.T) {
+	require.Equal(t, "acquired", DedupResultAcquired)
+	require.Equal(t, "duplicate", DedupResultDuplicate)
+}
+
+// TestDedupCounter_Arithmetic — арифметика трёх веток дедуп-фильтра.
+func TestDedupCounter_Arithmetic(t *testing.T) {
+	c := NewDedup()
+	c.IncAcquired()
+	c.IncAcquired()
+	c.IncDuplicate()
+	c.IncFailOpen()
+	c.IncFailOpen()
+	c.IncFailOpen()
+
+	acquired, duplicate, failOpen := c.Snapshot()
+	require.Equal(t, int64(2), acquired)
+	require.Equal(t, int64(1), duplicate)
+	require.Equal(t, int64(3), failOpen)
+}
+
+// TestDedupCounter_WritePrometheus_Format — экспорт: два result-серия
+// ep_dedup_total и отдельный счётчик деградации ep_dedup_failures_total;
+// пустой счётчик отдаёт нули во всех сериях сразу.
+func TestDedupCounter_WritePrometheus_Format(t *testing.T) {
+	c := NewDedup()
+	c.IncAcquired()
+	c.IncDuplicate()
+	c.IncFailOpen()
+	c.IncFailOpen()
+
+	var b strings.Builder
+	c.WritePrometheus(&b)
+	out := b.String()
+
+	require.Contains(t, out, "# HELP ep_dedup_total ")
+	require.Contains(t, out, "# TYPE ep_dedup_total counter")
+	require.Contains(t, out, `ep_dedup_total{result="acquired"} 1`)
+	require.Contains(t, out, `ep_dedup_total{result="duplicate"} 1`)
+	require.Contains(t, out, "# HELP ep_dedup_failures_total ")
+	require.Contains(t, out, "# TYPE ep_dedup_failures_total counter")
+	require.Contains(t, out, `ep_dedup_failures_total 2`)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		require.NotEmpty(t, line)
+	}
+
+	var bEmpty strings.Builder
+	NewDedup().WritePrometheus(&bEmpty)
+	require.Contains(t, bEmpty.String(), `ep_dedup_total{result="acquired"} 0`)
+	require.Contains(t, bEmpty.String(), `ep_dedup_total{result="duplicate"} 0`)
+	require.Contains(t, bEmpty.String(), `ep_dedup_failures_total 0`)
+}
+
+// TestDedupCounter_ConcurrentIncrements — гонка: 100 горутин инкрементируют
+// все три ветки вперемешку; итог — ровно n по каждой. Атомарность без
+// мьютекса (правило 9).
+func TestDedupCounter_ConcurrentIncrements(t *testing.T) {
+	c := NewDedup()
+	const n = 100
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.IncAcquired()
+			c.IncDuplicate()
+			c.IncFailOpen()
+		}()
+	}
+	wg.Wait()
+	acquired, duplicate, failOpen := c.Snapshot()
+	require.Equal(t, int64(n), acquired)
+	require.Equal(t, int64(n), duplicate)
+	require.Equal(t, int64(n), failOpen)
 }

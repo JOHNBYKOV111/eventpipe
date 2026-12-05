@@ -68,7 +68,6 @@ func TestPublishBatch_Backpressure(t *testing.T) {
 	reader, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumeTopics(topic),
-		kgo.ConsumerGroup("bp-readback-"+testkit.RunID(t)),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	require.NoError(t, err)

@@ -48,7 +48,11 @@ func (x *Toxi) KafkaProxy(t *testing.T, target string) (*client.Proxy, string) {
 	t.Helper()
 
 	name := "ep-" + RunID(t)
-	p, err := x.c.CreateProxy(name, "0.0.0.0:0", target)
+	listen := "0.0.0.0:0" // случайный порт внутри сети стенда (chaos-режим)
+	if port := envOr("EVENTPIPE_TOXI_PORT", ""); port != "" {
+		listen = "0.0.0.0:" + port // фиксированный порт, замапленный наружу (host-запуск)
+	}
+	p, err := x.c.CreateProxy(name, listen, target)
 	require.NoError(t, err, "создание прокси %s → %s", name, target)
 
 	t.Cleanup(func() {

@@ -5,13 +5,33 @@
 // партицию в assignment — воркеры создаются в OnPartitionsAssigned и
 // закрываются в OnPartitionsRevoked/Lost, число воркеров всегда равно
 // числу назначенных партиций. Конфиг задаёт число партиций топика, а не
-// число воркеров. Errgroup — только WithContext (сбор ошибок и ожидание
-// завершения воркеров), отмена — через общий ctx. Коммитер офсетов —
-// отдельная задача.
+// число воркеров. Errgroup — только WithContext: сбор ошибок poll/
+// commit и сторожа ошибок воркеров; воркеры вне errgroup (спавн из
+// kgo-колбэков — errgroup.Group не обещает Go из чужих горутин
+// параллельно с Wait), их дожидает собственный WaitGroup в Run.
+// Коммитер офсетов — отдельная задача.
 //
 // П14: decode проводного формата produce.eventsJSON (JSON-обёртка
 // {id, type, payload, metadata}); source — ключ партиции, который produce
 // кладёт при публикации. Формат proto на проводе не используется.
+//
+// П19: ядовитые записи (не декодируются: битый JSON, пустой ключ,
+// неизвестная schema_version) не теряются и не блокируют поток:
+// нормальные события батча идут в Handler немедленно, poison-записи —
+// в PoisonQueue (ретрай декода с паузами по политике П18, после
+// max_retries — публикация в events.dlq с заголовками-причинами).
+// Пока poison не решён, батч не коммитится: рестарт перечитает его
+// (дедуп П17 и уникальный индекс гасят повторы) — потерь нет.
+//
+// П21: graceful shutdown. Воркеры обрабатывают батчи не на отменяемом
+// родительском контексте, а на дожимном (shutdown ctx): SIGTERM не рвёт
+// обработку in-flight — батч дописывается целиком и офсет попадает в
+// финальный коммит Close (CommitOnClose). После отмены родительского ctx
+// воркерам даётся ShutdownTimeout; по истечении дожим отменяется —
+// прерванные батчи считаются необработанными (at-least-once: рестарт
+// перечитает, дедуп П17 погасит повторы), счётчик прерванных батчей
+// читается владельцем процесса (InterruptedBatches) и логируется там —
+// не висит молча.
 package consume
 
 import (
@@ -28,6 +48,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/johnbykov1989/eventpipe/internal/eventpipev1"
+	"github.com/johnbykov1989/eventpipe/internal/retry"
 )
 
 // Consumed — единица доставки обработчику: декодированное событие
@@ -76,6 +97,22 @@ type Options struct {
 	// group.id, получит события повторно (так тестируется семантика
 	// «до коммита — повторная доставка, после — одна»).
 	CommitOnClose bool
+
+	// Poison — очередь ядовитых записей (П19). nil — прежнее поведение
+	// П14 (skip + счётчик decodeErrs): совместимость старых тестов.
+	Poison *PoisonQueue
+
+	// PoisonRetry — паузы между попытками декодирования ядовитой записи
+	// (политика П18; интервалы — из секции retry конфига). Обязательна
+	// вместе с Poison: без пауз ретрай-Decode загонит воркер в тугой цикл.
+	PoisonRetry retry.Policy
+
+	// ShutdownTimeout (П21) — срок дожима in-flight после отмены
+	// родительского ctx: воркеры работают на дожимном контексте и
+	// получают таймаут на завершение текущих батчей. 0 — неограниченный
+	// дожим (shutdown ждёт воркеров сколько нужно). Отрицательное —
+	// ошибка конфигурации.
+	ShutdownTimeout time.Duration
 }
 
 const (
@@ -94,14 +131,28 @@ type Consumer struct {
 
 	mu      sync.RWMutex
 	workers map[int32]*worker
-	g       *errgroup.Group
+	g       *errgroup.Group // маркер «Run жив» для onAssigned (спавн — вне errgroup)
 	gctx    context.Context
 
+	wctx    context.Context // дожимный контекст воркеров (П21): переживает отмену родителя
 	procMu  sync.Mutex
 	procOff map[int32]int64 // последний обработанный offset по партиции
 	procEpo map[int32]int32 // leader epoch последнего обработанного батча
 
 	decodeErrs atomic.Int64
+
+	// П21: дожим in-flight.
+	graceExceeded atomic.Bool  // ShutdownTimeout истёк — дожим прерван
+	interrupted   atomic.Int64 // сколько батчей прервано таймаутом дожима
+
+	// Спавн воркеров вне errgroup: errgroup.Group не обещает Go из
+	// callback-горутин kgo параллельно с Wait в Run — -race ловил
+	// Add-vs-Wait на внутренностях группы. Инвариант «к моменту
+	// workerWG.Wait() новых Add нет» держится c.mu: Add — только под
+	// c.mu при !sealed; Run: seal под c.mu → workerWG.Wait().
+	workerWG sync.WaitGroup // воркеры: спавн из onAssigned (kgo-горутины)
+	sealed   bool           // Run завершил errgroup: новых воркеров не будет
+	werrCh   chan error     // первая ошибка воркера → сторож в errgroup
 }
 
 // New создаёт клиента franz-go. Протокол KIP-848 (next-generation rebalance)
@@ -156,19 +207,95 @@ func (o Options) validate() error {
 	if o.Handler == nil {
 		return fmt.Errorf("consume: handler не задан")
 	}
+	if o.Poison != nil && o.PoisonRetry.Attempts < 1 {
+		return fmt.Errorf("consume: poison_retry.attempts = %d, ожидалось >= 1", o.PoisonRetry.Attempts)
+	}
+	if o.ShutdownTimeout < 0 {
+		return fmt.Errorf("consume: shutdown_timeout = %v, ожидалось >= 0", o.ShutdownTimeout)
+	}
 	return nil
 }
 
 // Run запускает консюмера и блокируется до отмены ctx или первой ошибки
 // (обработчик, коммитер или fetch). Нормальное завершение: отменить ctx,
 // дождаться Run, затем Close — порядок обязателен.
+//
+// П21: после отмены ctx poll-петля завершается немедленно, а воркеры
+// продолжают обработку in-flight на дожимном контексте (wctx): батчи
+// дописываются целиком. Дожим ограничен ShutdownTimeout — по истечении
+// wctx отменяется, прерванные батчи считаются необработанными
+// (at-least-once). После возврата Run все воркеры завершены и procOff
+// отражает всё фактически обработанное — Close (CommitOnClose) коммитит
+// ровно это. Порядок in-flight → коммит обеспечивает Run перед Close.
+//
+// Воркеры — вне errgroup (спавн из onAssigned в kgo-горутинах): их дожим
+// и завершение дожидает Run через workerWG.Wait после seal; первая
+// ошибка воркера транслируется сторожем в errgroup (Run возвращает её
+// первой, errgroup отменяет gctx — pollLoop и commitLoop выходят).
 func (c *Consumer) Run(ctx context.Context) error {
-	// Errgroup только как WithContext: сбор ошибок и ожидание завершения
-	// воркеров; лимитирование не нужно — воркеров столько, сколько партиций.
+	// Errgroup — сбор ошибок poll/commit и сторожа воркеров; лимитирование
+	// не нужно — задач фиксированное число, воркеры вне errgroup.
 	g, gctx := errgroup.WithContext(ctx)
 	c.mu.Lock()
 	c.g, c.gctx = g, gctx
 	c.mu.Unlock()
+
+	// Дожимный контекст воркеров: WithoutCancel — родительский SIGTERM
+	// его не отменяет; отменить может только таймер дожима или выход
+	// из Run.
+	wctx, wcancel := context.WithCancel(context.WithoutCancel(ctx))
+	c.mu.Lock()
+	c.wctx = wctx
+	c.werrCh = make(chan error, 1)
+	c.mu.Unlock()
+
+	runDone := make(chan struct{})
+	defer func() {
+		wcancel()
+		close(runDone)
+	}()
+
+	// Таймер дожима (П21): стартует по отмене родительского ctx.
+	// Не в errgroup — он должен переживать завершение pollLoop и не
+	// участвовать в сборе ошибок; завершается гарантированно: либо
+	// истечение таймера, либо закрытие runDone в defer Run.
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-runDone:
+			return
+		}
+		if c.opts.ShutdownTimeout <= 0 {
+			return // неограниченный дожим: воркеры доделают сами
+		}
+		t := time.NewTimer(c.opts.ShutdownTimeout)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			c.graceExceeded.Store(true)
+			wcancel()
+		case <-runDone:
+		}
+	}()
+
+	// Мост ошибок воркеров в errgroup: воркеры вне errgroup (спавн из
+	// onAssigned в kgo-горутинах). Первая ошибка воркера возвращается
+	// сторожем — errgroup отменяет gctx, pollLoop/commitLoop выходят,
+	// Run возвращает её первой. Внутренний select закрывает гонку
+	// «ошибка воркера и отмена одновременно»: приоритет ошибке.
+	g.Go(func() error {
+		select {
+		case werr := <-c.werrCh:
+			return werr
+		case <-gctx.Done():
+			select {
+			case werr := <-c.werrCh:
+				return werr
+			default:
+				return nil // штатное выключение: дожим воркеров — вне errgroup
+			}
+		}
+	})
 
 	g.Go(func() error {
 		defer c.closeWorkers()
@@ -177,12 +304,24 @@ func (c *Consumer) Run(ctx context.Context) error {
 	if c.opts.CommitInterval > 0 {
 		g.Go(func() error { return c.commitLoop(gctx) })
 	}
-	return g.Wait()
+	gerr := g.Wait()
+
+	// Seal под тем же мьютексом, где onAssigned делает Add: с этого
+	// момента новых Add нет — инвариант для workerWG.Wait(). onAssigned
+	// при sealed отбрасывает assignment (как при g == nil): батчи доедут
+	// позже, at-least-once.
+	c.mu.Lock()
+	c.sealed = true
+	c.mu.Unlock()
+
+	c.workerWG.Wait() // дожим всех воркеров до возврата Run: in-flight → коммит
+	return gerr
 }
 
 // pollLoop — батчевое чтение: PollRecords → раскладка по партициям →
 // воркеры (одна горутина на партицию). На выходе закрывает каналы
-// воркеров, чтобы errgroup дождалась их завершения.
+// воркеров, чтобы они завершились: их дожидает workerWG.Wait в Run,
+// а не errgroup.
 func (c *Consumer) pollLoop(ctx context.Context) error {
 	defer c.closeWorkers()
 	maxPoll := c.opts.MaxPollRecords
@@ -240,29 +379,78 @@ func (c *Consumer) dispatch(ctx context.Context, part int32, recs []*kgo.Record)
 	}
 }
 
+// graceAbort — воркер понял, что обработку прервал таймаут дожима, а не
+// реальный отказ: батч считается необработанным (at-least-once, рестарт
+// перечитает), сбой не считается ошибкой консюмера — Run вернёт nil,
+// а владелец процесса залогирует факт по InterruptedBatches (П21:
+// «не висит молча»).
+func (c *Consumer) graceAbort(ctx context.Context) bool {
+	return ctx.Err() != nil && c.graceExceeded.Load()
+}
+
 // runWorker — одна горутина на партицию: decode → обработка батча →
 // отметка последнего обработанного offset (его забирает коммитер).
 // Канал закрывается при revoke/shutdown; буфер досчитывается до конца.
+// Первую ошибку записывает вызывающая горутина (onAssigned → мост в
+// errgroup, семантика «первая ошибка»).
+//
+// П21: обработка идёт на дожимном контексте (wctx) — SIGTERM не рвёт
+// батч посередине; превышение ShutdownTimeout прерывает Handler по ctx,
+// батч остаётся необработанным.
+//
+// П19-семантика батча: нормальные события — в Handler немедленно;
+// ядовитые — poisonToDLQ (ретрай декода, затем events.dlq). Батч
+// закоммичен, только когда разрешены ВСЕ его poison-записи: offset
+// ядовитой записи не маскируется обработанными после неё — рестарт
+// перечитает батч целиком, дедуп П17 погасит повторы нормальных.
 func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 	for recs := range w.ch {
 		consumed := make([]Consumed, 0, len(recs))
+		pending := make([]*kgo.Record, 0)
 		var last *kgo.Record
 		for _, r := range recs {
 			ev, err := decodeRecord(r)
 			if err != nil {
-				// Битая запись пропускается (poison-запись): не останавливаем
-				// партицию, ошибку считаем; до DLQ-роутинга — счётчик.
+				// П19: ядовитая запись не теряется и не блокирует поток.
+				// Poison == nil — прежнее поведение П14: skip + счётчик
+				// (совместимость старых тестов и конфигураций без DLQ).
+				if c.opts.Poison == nil {
+					c.decodeErrs.Add(1)
+					continue
+				}
 				c.decodeErrs.Add(1)
+				pending = append(pending, r)
 				continue
 			}
 			consumed = append(consumed, ev)
 			last = r
 		}
-		if len(consumed) == 0 {
-			continue
+		if len(consumed) > 0 {
+			if err := c.opts.Handler(ctx, consumed); err != nil {
+				if c.graceAbort(ctx) {
+					c.interrupted.Add(1)
+					return nil
+				}
+				return fmt.Errorf("consume: партиция %d: обработчик: %w", part, err)
+			}
 		}
-		if err := c.opts.Handler(ctx, consumed); err != nil {
-			return fmt.Errorf("consume: партиция %d: обработчик: %w", part, err)
+		for _, r := range pending {
+			// Отмена ctx внутри poison-цикла — возврат ошибки: батч не
+			// обработан до конца и не закоммичен (at-least-once), при
+			// рестарте перечитается. Это НЕ тихая потеря. Исключение —
+			// дожимная отмена по таймауту (П21): тоже at-least-once,
+			// но не сбой консюмера.
+			if err := c.poisonToDLQ(ctx, part, r); err != nil {
+				if c.graceAbort(ctx) {
+					c.interrupted.Add(1)
+					return nil
+				}
+				return err
+			}
+			last = r
+		}
+		if last == nil {
+			continue // пустой батч: хранилище и коммитер не дёргаются
 		}
 		c.procMu.Lock()
 		if off, ok := c.procOff[part]; !ok || last.Offset > off {
@@ -274,11 +462,57 @@ func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 	return nil
 }
 
+// poisonToDLQ — судьба одной ядовитой записи в живой сессии:
+//   - повторный декод: если запись «вылечилась» (декодер обновился в
+//     живой сессии, осознанный сценарий rolling-обновления), она
+//     обрабатывается немедленно — дедуп П17 гасит повтор;
+//   - каждая неудачная попытка — OnPoison: счётчик по адресу записи
+//     (in-memory, осознанное ограничение v1); до порога — ретрай,
+//     после порога — публикация в events.dlq;
+//   - отказ DLQ-писателя — тоже попытка: цикл продолжается с паузами,
+//     батч не закоммичен, запись не теряется;
+//   - паузы — NextBackoff(attempt) политики П18 (экспонента + джиттер
+//     из секции retry конфига).
+//
+// Возврат nil — запись разрешена (DLQ или вылечилась), батч можно
+// коммитить. Возврат ctx.Err() — отмена во время паузы: батч не
+// закоммичен, запись доедет после рестарта.
+func (c *Consumer) poisonToDLQ(ctx context.Context, part int32, r *kgo.Record) error {
+	attempt := 0
+	for {
+		ev, derr := decodeRecord(r)
+		if derr == nil {
+			// Запись «вылечилась»: обработка немедленно, вне общего батча.
+			if err := c.opts.Handler(ctx, []Consumed{ev}); err != nil {
+				return fmt.Errorf("consume: партиция %d: обработчик: %w", part, err)
+			}
+			return nil
+		}
+		reason := ClassifyDecodeError(derr)
+		cause := NewDLQCause(reason, derr, string(r.Key), c.opts.Topic, r.Partition, r.Offset)
+		sent, werr := c.opts.Poison.OnPoison(ctx, r.Value, cause)
+		if werr == nil && sent {
+			return nil
+		}
+		attempt++
+		pause := c.opts.PoisonRetry.NextBackoff(attempt)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
 // decodeRecord — decode проводной записи: JSON-обёртка события
 // (формат produce.eventsJSON) + source из ключа партиции. Пустой ключ —
-// ошибка decode: событий без source на проводе не существует (produce
-// fail-closed на пустом source), значит это либо чужая запись, либо
-// повреждение — в счётчик poison.
+// ошибка decode (маркер ErrEmptyKey): событий без source на проводе не
+// существует (produce fail-closed на пустом source), значит это либо
+// чужая запись, либо повреждение — в DLQ-слой П19.
+//
+// Версионный gate (П19): metadata.schema_version — 1 или отсутствует
+// (записи П14 совместимы). Неизвестная версия — реальная ветка
+// декодера: маркер ErrUnknownSchema → причина DLQReasonUnknownSchema.
 func decodeRecord(r *kgo.Record) (Consumed, error) {
 	var wire wireEvent
 	if err := json.Unmarshal(r.Value, &wire); err != nil {
@@ -286,7 +520,10 @@ func decodeRecord(r *kgo.Record) (Consumed, error) {
 	}
 	source := string(r.Key)
 	if source == "" {
-		return Consumed{}, fmt.Errorf("decode: запись без ключа (source)")
+		return Consumed{}, fmt.Errorf("decode: %w", ErrEmptyKey)
+	}
+	if v, ok := wire.Metadata["schema_version"]; ok && v != "1" {
+		return Consumed{}, fmt.Errorf("decode: %w: %q (поддерживается 1)", ErrUnknownSchema, v)
 	}
 	return Consumed{
 		Source: source,
@@ -378,15 +615,34 @@ func (c *Consumer) Close(ctx context.Context) error {
 	return err
 }
 
+// GraceExceeded — П21: дожим in-flight при выключении не уложился в
+// ShutdownTimeout. Владелец процесса логирует это при выключении.
+func (c *Consumer) GraceExceeded() bool {
+	return c.graceExceeded.Load()
+}
+
+// InterruptedBatches — П21: сколько батчей прервано таймаутом дожима
+// (не считаются сбоем: at-least-once — рестарт перечитает, дедуп П17
+// погасит повторы). Владелец процесса логирует при выключении.
+func (c *Consumer) InterruptedBatches() int64 {
+	return c.interrupted.Load()
+}
+
 // onAssigned — для каждой назначенной партиции создаётся ровно один
 // воркер (горутина); их число равно размеру assignment и пересоздаётся
-// на каждом rebalance.
+// на каждом rebalance. Воркеры получают дожимный контекст (П21).
+//
+// Спавн — вне errgroup: errgroup.Group не обещает Go из callback-горутин
+// kgo параллельно с Wait в Run (race Add-vs-Wait на внутренностях).
+// Собственный WaitGroup: Add — только под c.mu при !sealed, Run —
+// seal под c.mu → workerWG.Wait. Инвариант «к моменту Wait новых Add
+// нет» держится одним мьютексом, без опоры на дренаж колбэков kgo.
 func (c *Consumer) onAssigned(_ context.Context, _ *kgo.Client, parts map[string][]int32) {
 	c.mu.Lock()
-	g, gctx := c.g, c.gctx
-	if g == nil {
+	wctx := c.wctx
+	if c.g == nil || c.sealed {
 		c.mu.Unlock()
-		return // assignment до Run: батчи отбрасываются и доедут позже
+		return // assignment до Run / после seal: батчи отбрасываются и доедут позже
 	}
 	newWorkers := make(map[int32]*worker, len(parts))
 	for _, ps := range parts {
@@ -396,14 +652,31 @@ func (c *Consumer) onAssigned(_ context.Context, _ *kgo.Client, parts map[string
 			newWorkers[p] = w
 		}
 	}
+	c.workerWG.Add(len(newWorkers)) // под c.mu при !sealed: инвариант Add-before-Wait
 	c.mu.Unlock()
 	for p, w := range newWorkers {
-		c.g.Go(func() error { return c.runWorker(gctx, p, w) })
+		go func(p int32, w *worker) {
+			defer c.workerWG.Done()
+			if werr := c.runWorker(wctx, p, w); werr != nil {
+				c.recordWorkerErr(werr)
+			}
+		}(p, w)
+	}
+}
+
+// recordWorkerErr — первая ошибка воркера уходит в мост Run (канал на 1):
+// сторож в errgroup возвращает её, errgroup отменяет gctx — pollLoop и
+// commitLoop выходят, Run возвращает ошибку первой. Последующие ошибки
+// воркеров отброшены (семантика errgroup — первая ошибка).
+func (c *Consumer) recordWorkerErr(err error) {
+	select {
+	case c.werrCh <- err:
+	default: // первая ошибка уже в канале
 	}
 }
 
 // onRevoked / onLost — партиции уходят: воркеру закрывается канал,
-// буфер досчитывается, errgroup дожидается завершения.
+// буфер досчитывается; завершение воркеров дожидает workerWG.Wait в Run.
 func (c *Consumer) onRevoked(_ context.Context, _ *kgo.Client, parts map[string][]int32) {
 	c.stopPartitions(parts)
 }
@@ -426,7 +699,8 @@ func (c *Consumer) stopPartitions(parts map[string][]int32) {
 	}
 }
 
-// closeWorkers — финальная остановка всех воркеров (после pollLoop).
+// closeWorkers — финальная остановка всех воркеров (после pollLoop):
+// закрывает каналы; завершение горутин воркеров дожидает workerWG.Wait в Run.
 func (c *Consumer) closeWorkers() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -444,6 +718,9 @@ func (c *Consumer) AssignedPartitions() int {
 }
 
 // DecodeErrors — сколько записей не декодировалось (poison-записи).
+// С П19 счётчик учитывает КАЖДУЯ неудачная попытка декода: как skip-режим
+// (Poison == nil), так и перевод в DLQ-очередь. Точный путь poison
+// виден в метриках DLQ (П24: ep_dlq_lag).
 func (c *Consumer) DecodeErrors() int64 {
 	return c.decodeErrs.Load()
 }

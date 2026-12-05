@@ -44,6 +44,7 @@ type Kafka struct {
 	Partitions int      `yaml:"partitions" env:"PARTITIONS"`
 	GroupID    string   `yaml:"group_id" env:"GROUP_ID"`
 	Producer   Producer `yaml:"producer" env:"PRODUCER"`
+	Consumer   Consumer `yaml:"consumer" env:"CONSUMER"`
 }
 
 type Producer struct {
@@ -70,6 +71,32 @@ type ProducerRetry struct {
 	Jitter         float64  `yaml:"jitter" env:"JITTER"`                   // ±доля отклонения, [0; 1)
 }
 
+// Consumer — секция консюмера (П20/П21).
+//
+// П20: периодический коммит обработанных офсетов. Окно повторной доставки
+// после SIGKILL равно commit_interval: SIGKILL не запускает финальный
+// коммит (CommitOnClose), некоммиченное рестарт перечитает — дедуп П17 и
+// уникальный индекс (source,id) гасят дубли (ноль потерь, ноль дублей в БД).
+//
+// П21: shutdown_timeout — лимит дожима in-flight батчей после SIGTERM:
+// воркеры доделывают начатые батчи в пределах этого окна; превышение
+// логируется владельцем (GraceExceeded/InterruptedBatches), прерванные
+// батчи не теряются — рестарт перечитает их (at-least-once), дедуп
+// отсечёт повторы. Единый дедлайн выключения консюмера.
+type Consumer struct {
+	// CommitInterval — период коммита обработанных офсетов отдельной
+	// задачей. 0 — без периодического коммита: только финальный в Close
+	// (CommitOnClose). Отрицательный — конфигурационная ошибка.
+	CommitInterval Duration `yaml:"commit_interval" env:"COMMIT_INTERVAL"`
+
+	// ShutdownTimeout — лимит дожима in-flight после SIGTERM. 0 —
+	// неограниченный дожим (легитимно: остановка не обрезает батчи,
+	// но и не ограничена по времени), отрицательный — ошибка. Дефолт 2s —
+	// достаточен для обычного store-обработчика; превышение не сбой, а
+	// переход в at-least-once с логом.
+	ShutdownTimeout Duration `yaml:"shutdown_timeout" env:"SHUTDOWN_TIMEOUT"`
+}
+
 type Postgres struct {
 	DSN        string `yaml:"dsn" env:"DSN"`
 	MigrateDSN string `yaml:"migrate_dsn" env:"MIGRATE_DSN"`
@@ -83,14 +110,25 @@ type Redis struct {
 	DedupTTL Duration `yaml:"dedup_ttl" env:"DEDUP_TTL"`
 }
 
+// Retry — ретрай-политика консюмера (П18/П19): паузы между попытками
+// декодирования ядовитой записи и повторные попытки обработчика.
+// Формула — internal/retry.Policy (П18): экспонента с потолком и
+// джиттером; валидация зеркалит retry.Policy.Validate.
 type Retry struct {
 	MaxAttempts    int      `yaml:"max_attempts" env:"MAX_ATTEMPTS"`
 	InitialBackoff Duration `yaml:"initial_backoff" env:"INITIAL_BACKOFF"`
 	MaxBackoff     Duration `yaml:"max_backoff" env:"MAX_BACKOFF"`
+	Jitter         float64  `yaml:"jitter" env:"JITTER"` // ±доля отклонения, [0; 1)
 }
 
+// DLQ — маршрут ядовитых событий (П19): topic events.dlq с
+// заголовками-причинами; max_retries — число попыток обработки poison
+// до увода в DLQ. Глубина контролируется метрикой ep_dlq_lag (П24);
+// DLQ — ручной разбор, автоматического consumer'а нет (решение v1,
+// README Design decisions).
 type DLQ struct {
-	Topic string `yaml:"topic" env:"TOPIC"`
+	Topic      string `yaml:"topic" env:"TOPIC"`
+	MaxRetries int    `yaml:"max_retries" env:"MAX_RETRIES"`
 }
 
 // durationType — кэш типа Duration для быстрого сравнения в applyEnv.
@@ -123,6 +161,15 @@ func Default() Config {
 					Jitter:         0.3,
 				},
 			},
+			// Периодический коммит раз в секунду: окно повторной доставки
+			// после SIGKILL ограничено секундой необработанных событий
+			// (дедуп П17 гасит дубли, правило 9 — коммитер отдельная горутина).
+			// П21: дожим in-flight после SIGTERM — 2s (DoD П21): достаточен
+			// для store-обработчика, превышение — at-least-once с логом.
+			Consumer: Consumer{
+				CommitInterval:  Duration(1 * time.Second),
+				ShutdownTimeout: Duration(2 * time.Second),
+			},
 		},
 		//nolint:gosec // dev-дефолт, локальная БД без секретов
 		Postgres: Postgres{
@@ -140,8 +187,12 @@ func Default() Config {
 			MaxAttempts:    5,
 			InitialBackoff: Duration(100 * time.Millisecond),
 			MaxBackoff:     Duration(2 * time.Second),
+			Jitter:         0.3,
 		},
-		DLQ: DLQ{Topic: "events.dlq"},
+		DLQ: DLQ{
+			Topic:      "events.dlq",
+			MaxRetries: 3,
+		},
 	}
 }
 
@@ -216,6 +267,18 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("kafka.producer.retry.jitter = %v, ожидалось в диапазоне [0; 1)", pr.Retry.Jitter))
 	}
 
+	// П20: периодический коммит офсетов. 0 — легитимное «без периодического
+	// коммита» (только финальный в Close), отрицательное — ошибка.
+	if c.Kafka.Consumer.CommitInterval < 0 {
+		errs = append(errs, fmt.Errorf("kafka.consumer.commit_interval отрицательный: %v", c.Kafka.Consumer.CommitInterval))
+	}
+	// П21: лимит дожима in-flight. 0 — легитимное «неограниченный дожим»
+	// (остановка не обрезает батчи), отрицательное — ошибка: бессмысленный
+	// «дожим назад» скрывает ошибку конфигурации за странным рантаймом.
+	if c.Kafka.Consumer.ShutdownTimeout < 0 {
+		errs = append(errs, fmt.Errorf("kafka.consumer.shutdown_timeout отрицательный: %v", c.Kafka.Consumer.ShutdownTimeout))
+	}
+
 	if c.Postgres.DSN == "" {
 		errs = append(errs, errors.New("postgres.dsn пуст"))
 	}
@@ -231,8 +294,14 @@ func (c Config) Validate() error {
 	if c.Retry.InitialBackoff <= 0 || c.Retry.MaxBackoff < c.Retry.InitialBackoff {
 		errs = append(errs, errors.New("retry: требуется 0 < initial_backoff <= max_backoff"))
 	}
+	if c.Retry.Jitter < 0 || c.Retry.Jitter >= 1 {
+		errs = append(errs, fmt.Errorf("retry.jitter = %v, ожидалось в диапазоне [0; 1)", c.Retry.Jitter))
+	}
 	if c.DLQ.Topic == "" {
 		errs = append(errs, errors.New("dlq.topic пуст"))
+	}
+	if c.DLQ.MaxRetries < 1 {
+		errs = append(errs, fmt.Errorf("dlq.max_retries = %d, ожидалось >= 1", c.DLQ.MaxRetries))
 	}
 
 	return errors.Join(errs...)

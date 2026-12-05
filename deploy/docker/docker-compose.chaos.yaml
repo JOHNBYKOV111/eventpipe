@@ -44,6 +44,7 @@ services:
     ports:
       - "8475:8474"   # API для тестов: создание прокси и токсиков
       - "19092:19092" # сам прокси-порт до kafka:9092
+      - "19093:19093" # порт e2e reconnect-теста (П23): 19092 занят прокси chaos.sh
     depends_on:
       kafka:
         condition: service_healthy
