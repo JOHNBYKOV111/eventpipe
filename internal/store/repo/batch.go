@@ -89,4 +89,3 @@ func (b *Batcher) UpsertEvents(ctx context.Context, events []Event) (int64, erro
 	}
 	return tag.RowsAffected(), nil
 }
-

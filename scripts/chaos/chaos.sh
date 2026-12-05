@@ -40,6 +40,12 @@ until TEST_KAFKA_BROKERS=localhost:19092 go test -tags=chaos -count=1 -run TestP
   sleep 2
 done
 echo ">>> брокер готов"
+echo ">>> прогрев group coordinator"
+for i in $(seq 1 60); do
+  timeout 30 docker exec eventpipe-kafka-chaos /opt/kafka/bin/kafka-consumer-groups.sh \
+    --bootstrap-server localhost:9092 --list >/dev/null 2>&1 && break
+  sleep 2
+done
 
 echo ">>> хаос-тесты"
 TEST_KAFKA_BROKERS=localhost:19092 \
@@ -48,6 +54,7 @@ TEST_TOXIPROXY=http://localhost:8475 \
 
 echo ">>> e2e reconnect: Kafka переподключился между батчами (П23)"
 TEST_KAFKA_BROKERS=localhost:19093 \
+TEST_POSTGRES_DSN=postgres://postgres:postgres@localhost:15432/eventpipe?sslmode=disable \
 EVENTPIPE_TOXIPROXY_ADDR=http://localhost:8475 \
 TEST_TOXI_TARGET=kafka:9092 \
 EVENTPIPE_TOXI_PORT=19093 \
