@@ -21,9 +21,15 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/johnbykov1989/eventpipe/internal/config"
+	"github.com/johnbykov1989/eventpipe/internal/obs/tracing"
 	"github.com/johnbykov1989/eventpipe/internal/retry"
 )
 
@@ -185,13 +191,27 @@ func (p *Producer) Publish(ctx context.Context, source, eventID string, payload 
 		return fmt.Errorf("produce: контекст отменён до записи: %w", ctx.Err())
 	}
 
+	tracer := otel.Tracer("eventpipe/produce")
+	ctx, span := tracer.Start(ctx, "produce.Publish", trace.WithAttributes(
+		attribute.String("event_id", eventID),
+		attribute.String("source", source),
+		attribute.String("messaging.system", "kafka"),
+		attribute.String("messaging.destination.name", p.topic),
+	))
+	defer span.End()
+
+	hdrMap := map[string][]byte{HeaderEventID: []byte(eventID)}
+	hdrMap = tracing.InjectTrace(ctx, hdrMap)
+	hdrs := make([]kgo.RecordHeader, 0, len(hdrMap))
+	for k, v := range hdrMap {
+		hdrs = append(hdrs, kgo.RecordHeader{Key: k, Value: v})
+	}
+
 	rec := &kgo.Record{
-		Topic: p.topic,
-		Key:   []byte(source),
-		Headers: []kgo.RecordHeader{
-			{Key: HeaderEventID, Value: []byte(eventID)},
-		},
-		Value: payload,
+		Topic:   p.topic,
+		Key:     []byte(source),
+		Headers: hdrs,
+		Value:   payload,
 	}
 
 	op := func() error {
@@ -214,6 +234,7 @@ func (p *Producer) Publish(ctx context.Context, source, eventID string, payload 
 	}
 
 	if err := p.policy.Run(ctx, op, isNetRetriable); err != nil {
+		span.SetStatus(codes.Error, err.Error())
 		return fmt.Errorf("produce: запись в топик %q: %w", p.topic, err)
 	}
 	return nil

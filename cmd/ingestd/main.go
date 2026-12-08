@@ -11,6 +11,8 @@
 // pgxpool здесь не применимы (нет консюмера и хранилища) — их порядок
 // закреплён в cmd/consumerd/main.go. Бюджет выключения общий: flush
 // получает остаток gracefulShutdownTimeout после дожима gRPC.
+// П24: гистограмма ep_publish_latency_seconds, единый /metrics через
+// metrics.Aggregate (обе серии скрейпер видит с первой выборки).
 package main
 
 import (
@@ -30,6 +32,7 @@ import (
 	"github.com/johnbykov1989/eventpipe/internal/obs"
 	"github.com/johnbykov1989/eventpipe/internal/obs/health"
 	"github.com/johnbykov1989/eventpipe/internal/obs/metrics"
+	"github.com/johnbykov1989/eventpipe/internal/obs/tracing"
 	"github.com/johnbykov1989/eventpipe/internal/produce"
 	"google.golang.org/grpc"
 	grpchealth "google.golang.org/grpc/health"
@@ -55,6 +58,20 @@ func run() error {
 	configPath := flag.String("config", "", "путь к YAML-конфигу")
 	flag.Parse()
 
+	// П25: трейсинг (OTLP/HTTP → Jaeger). Shutdown — defer: выполняется
+	// последним, flush экспортёра после GracefulStop и Close продюсера.
+	tp, err := tracing.Setup(context.Background(), "ingestd", "v1")
+	if err != nil {
+		return fmt.Errorf("ingestd: tracing: %w", err)
+	}
+	defer func() {
+		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := tracing.Shutdown(shCtx, tp); serr != nil {
+			slog.Warn("ingestd: tracing shutdown", "err", serr)
+		}
+	}()
+
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
@@ -66,6 +83,7 @@ func run() error {
 		"grpc_port", cfg.GRPCPort,
 		"metrics_port", cfg.MetricsPort,
 		"kafka_topic", cfg.Kafka.Topic,
+		"kafka_brokers", cfg.Kafka.Brokers, // диагностика П29
 	)
 
 	// П3: конструируем Authenticator до поднятия listener — fail-fast.
@@ -86,6 +104,10 @@ func run() error {
 
 	// П8: счётчик один на процесс: ingest инкрементирует, obs экспортирует.
 	counter := metrics.NewIngested()
+
+	// П24: гистограмма длительности публикации — один на процесс:
+	// ingest наблюдает, obs экспортирует той же агрегатной рукой.
+	publishLat := metrics.NewPublishLatency()
 
 	// Правило 9: единственный источник отмены — контекст.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -112,9 +134,11 @@ func run() error {
 		),
 	)
 
-	// П8: obs-сервер на MetricsPort: /metrics (Prometheus) и /healthz
-	// с реальным ping продюсера. Дедлайн ping — дефолт ручки (3с).
-	obsSrv := obs.NewServer(cfg.MetricsPort, counter, health.NewHandler(producer, 0))
+	// П8/П24: obs-сервер на MetricsPort: /metrics — единый экспорт
+	// ep_ingested_total и ep_publish_latency_seconds (Aggregate, nil-частей
+	// нет — обе метрики обязательны), /healthz с реальным ping продюсера.
+	// Дедлайн ping — дефолт ручки (3с).
+	obsSrv := obs.NewServer(cfg.MetricsPort, metrics.NewAggregate(counter, publishLat), health.NewMatrix(0, health.NamedCheck{Name: "kafka", Check: producer}))
 	go func() {
 		if err := obsSrv.Run(ctx); err != nil {
 			logger.Error("ingestd: obs-сервер", "err", err)
@@ -128,9 +152,10 @@ func run() error {
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	grpc_health_v1.RegisterHealthServer(srv, healthServer)
 
-	// П8: сервис с публикацией (П6) и счётчиком публикаций.
+	// П8/П24: сервис с публикацией (П6), счётчиком публикаций и замером
+	// длительности публикации.
 	// Health-only New() остаётся в ingest для тестов.
-	ingest.NewWithProducer(producer).WithMetrics(counter).Register(srv)
+	ingest.NewWithProducer(producer).WithMetrics(counter).WithLatency(publishLat).Register(srv)
 
 	// П3: reflection — чтобы grpcurl мог вызывать методы без -proto и
 	// -import-path: разыменование схемы идёт через сам сервер.

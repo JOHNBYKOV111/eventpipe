@@ -1,0 +1,92 @@
+# configs/config.example.yaml
+# Конфигурация eventpipe (Production Ready)
+
+# --- Server ---
+grpc_port: 50051
+metrics_port: 9091
+
+# --- Auth (П3) ---
+# dev_key обязателен: пустой или без префикса "epk-" — ingestd не стартует
+# (fail-fast в NewAuthenticator в cmd/ingestd/main.go).
+# Значение задаётся через config.yaml в реальном окружении или через env:
+# EVENTPIPE_AUTH_DEV_KEY. Пример ключа для локального запуска:
+#   EVENTPIPE_AUTH_DEV_KEY=epk-dev-local-change-me-0123456789abcdef
+auth: {dev_key: "epk-dev-123"}
+
+# --- Kafka ---
+kafka:
+  brokers:
+    - "localhost:9092"
+  topic: "events"
+  partitions: 6
+  group_id: "eventpipe-consumer"
+  # Настройки продюсера
+  producer:
+    max_buffered_records: 10000
+    acks: "all"
+    idempotent: true
+    # Дедлайн одной попытки доставки, включает ожидание acks=all (П5).
+    publish_timeout: "10s"
+    # Ретрай-политика публикации (П5/П18): экспоненциальный backoff с
+    # джиттером; валидационные и контекстные ошибки не ретраются.
+    retry:
+      attempts: 5
+      initial_backoff: "200ms"
+      max_backoff: "5s"
+      jitter: 0.3
+  # Настройки консюмера (П20/П21).
+  #
+  # П20: периодический коммит обработанных офсетов. Окно повторной
+  # доставки после SIGKILL ограничено commit_interval: SIGKILL не запускает
+  # финальный коммит, рестарт перечитает некоммиченное — дедуп П17 и
+  # уникальный индекс (source,id) гасят дубли (ноль потерь, ноль дублей
+  # в БД). 0 — без периодического коммита: только финальный в Close.
+  #
+  # П21: shutdown_timeout — лимит дожима in-flight батчей после SIGTERM:
+  # воркеры доделывают начатые батчи в пределах окна; превышение
+  # логируется (GraceExceeded/InterruptedBatches), прерванные батчи
+  # не теряются — рестарт перечитает их (at-least-once), дедуп отсечёт
+  # повторы. Порядок выключения консюмера: in-flight → коммит →
+  # pgxpool → продюсер (DLQ-клиент). 0 — неограниченный дожим,
+  # отрицательное — ошибка конфигурации.
+  consumer:
+    commit_interval: "1s"
+    shutdown_timeout: "2s"
+
+# --- PostgreSQL ---
+postgres:
+  # DSN для pgxpool
+  dsn: "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  # DSN для миграций (golang-migrate)
+  migrate_dsn: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  max_conns: 20
+
+# --- Redis ---
+redis:
+  addr: "localhost:56379"
+  password: ""
+  db: 0
+  # TTL для дедупликации (должен быть меньше окна повторной доставки)
+  dedup_ttl: "5m"
+
+# --- Retry & Backoff ---
+# Ретрай-политика консюмера (П18/П19): паузы между попытками
+# декодирования ядовитой записи и повторные попытки обработчика.
+# Формула — internal/retry.Policy: экспонента с потолком и джиттером.
+retry:
+  max_attempts: 5
+  initial_backoff: "100ms"
+  max_backoff: "2s"
+  jitter: 0.3
+
+# --- DLQ (П19) ---
+# Маршрут ядовитых событий: после max_retries попыток декодирования
+# запись уходит в events.dlq с заголовками-причинами (dlq_reason,
+# dlq_source, dlq_error, dlq_attempts, dlq_orig_topic, dlq_partition,
+# dlq_offset). Поток не блокируется: нормальные события батча
+# обрабатываются немедленно. Глубина DLQ контролируется метрикой
+# ep_dlq_lag (П24). DLQ — ручной разбор, автоматического consumer'а
+# нет — осознанное решение v1 (README, Design decisions, п. 1).
+dlq:
+  topic: "events.dlq"
+  max_retries: 3

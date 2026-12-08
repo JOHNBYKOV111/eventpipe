@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/johnbykov1989/eventpipe/internal/obs/health"
 	"github.com/johnbykov1989/eventpipe/internal/obs/metrics"
 )
 
@@ -20,10 +19,24 @@ type Server struct {
 }
 
 // NewServer собирает сервер: mux с двумя ручками, без лишнего.
-// ingested — счётчик ep_ingested_total, h — health-ручка с реальным ping.
-func NewServer(port int, ingested *metrics.IngestedCounter, h *health.Handler) *Server {
+// exp — всё, что экспортирует серии в exposition-формат: единый /metrics
+// собирает в себя ep_ingested_total и ep_publish_latency_seconds через
+// metrics.Aggregate (wiring — в cmd/ingestd/main.go). Интерфейс вместо
+// конкретного типа (П24): новые метрики добавляются агрегатом, без правки
+// Server. h — health-ручка с реальным ping.
+//
+// Если h == nil, подставляется дефолтный health-хендлер (200 ok), чтобы
+// NewServer не паниковал в тестах, где health-ручка не нужна.
+func NewServer(port int, exp metrics.Exporter, h http.Handler) *Server {
+	if h == nil {
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})
+	}
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", metrics.Handler(ingested))
+	mux.Handle("/metrics", metrics.Handler(exp))
 	mux.Handle("/healthz", h)
 	return &Server{http: &http.Server{
 		Addr:              fmt.Sprintf(":%d", port),

@@ -1,0 +1,31 @@
+# Наблюдаемость (П27): Prometheus + Grafana. Подключается оверлеем:
+#   docker compose -f docker-compose.yml -f deploy/docker/observability.yaml up -d
+# Оба процесса (ingestd, consumerd) бегут на хосте, поэтому Prometheus
+# скрейпит host.docker.internal (host-gateway). Порт Prometheus на хосте —
+# 9095: 9090 занят метриками ingestd. Каталог монтируется целиком (а не
+# одиночным файлом) — обход бага bind-mount одного файла в WSL Docker Desktop.
+services:
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    container_name: eventpipe-prometheus
+    command:
+      - --config.file=/promconfig/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./deploy/observability:/promconfig:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "9095:9090"
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: eventpipe-grafana
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"

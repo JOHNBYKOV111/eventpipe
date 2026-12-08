@@ -173,8 +173,8 @@ func Default() Config {
 		},
 		//nolint:gosec // dev-дефолт, локальная БД без секретов
 		Postgres: Postgres{
-			DSN:        "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable",
-			MigrateDSN: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable",
+			DSN:        "postgres://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable",
+			MigrateDSN: "pgx5://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable",
 			MaxConns:   20,
 		},
 		Redis: Redis{

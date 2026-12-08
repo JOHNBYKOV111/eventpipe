@@ -14,11 +14,11 @@ run: build
 	./bin/ingestd -config configs/config.example.yaml
 
 up:
-	docker compose --profile chaos up -d
+	docker compose -f docker-compose.yml -f deploy/docker/observability.yaml --profile chaos up -d
 	docker compose ps
 
 down:
-	docker compose --profile chaos down -v
+	docker compose -f docker-compose.yml -f deploy/docker/observability.yaml --profile chaos down -v
 
 proto:
 	protoc --proto_path=proto --proto_path=/usr/include \

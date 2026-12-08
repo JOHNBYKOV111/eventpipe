@@ -1,6 +1,7 @@
 // П8: тесты счётчика ep_ingested_total. Правило 9: конкурентный инкремент
 // проверяется гонкой горутин — go test -race ловит атомарность без мьютекса.
 // П17: те же проверки для DedupCounter (ep_dedup_total, ep_dedup_failures_total).
+// П24: PublishLatency, DLQCounter, LagGauge, StoreBatchSize, Aggregate.
 package metrics
 
 import (
@@ -210,4 +211,207 @@ func TestDedupCounter_ConcurrentIncrements(t *testing.T) {
 	require.Equal(t, int64(n), acquired)
 	require.Equal(t, int64(n), duplicate)
 	require.Equal(t, int64(n), failOpen)
+}
+
+// ─── П24: новые метрики ───────────────────────────────────────────────
+
+// TestMetricNameConstants — имена серий lag-метрик: контракт дашбордов.
+func TestMetricNameConstants(t *testing.T) {
+	require.Equal(t, "ep_consumer_lag", MetricConsumerLag)
+	require.Equal(t, "ep_dlq_lag", MetricDlqLag)
+}
+
+// TestPublishLatency_Empty — пустая гистограмма: нули во всех бакетах,
+// _sum 0 и _count 0 в экспорте. Скрейпер видит все серии сразу.
+func TestPublishLatency_Empty(t *testing.T) {
+	h := NewPublishLatency()
+	counts, sum, count := h.Snapshot()
+	require.Len(t, counts, 12)
+	for _, c := range counts {
+		require.Zero(t, c)
+	}
+	require.Zero(t, sum)
+	require.Zero(t, count)
+
+	var b strings.Builder
+	h.WritePrometheus(&b)
+	out := b.String()
+	require.Contains(t, out, "# HELP ep_publish_latency_seconds ")
+	require.Contains(t, out, "# TYPE ep_publish_latency_seconds histogram")
+	require.Contains(t, out, `ep_publish_latency_seconds_bucket{le="0.001"} 0`)
+	require.Contains(t, out, `ep_publish_latency_seconds_bucket{le="+Inf"} 0`)
+	require.Contains(t, out, "ep_publish_latency_seconds_sum 0")
+	require.Contains(t, out, "ep_publish_latency_seconds_count 0")
+}
+
+// TestPublishLatency_Observe_Cumulative — семантика cumulative-бакетов
+// exposition: наблюдение ≤ верхней границы заходит во ВСЕ большие бакеты.
+// Наблюдения: 0.001, 0.02, 0.5, 15 (последнее — только в +Inf).
+// Ожидаемые cumulative-счётчики: [1,1,1,2,2,2,2,3,3,3,3,3].
+func TestPublishLatency_Observe_Cumulative(t *testing.T) {
+	h := NewPublishLatency()
+	h.Observe(0.001)
+	h.Observe(0.02)
+	h.Observe(0.5)
+	h.Observe(15)
+
+	counts, sum, count := h.Snapshot()
+	require.Equal(t, []int64{1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3}, counts)
+	require.InDelta(t, 15.521, sum, 1e-6) // 0.001+0.02+0.5+15
+	require.Equal(t, int64(4), count)
+}
+
+// TestPublishLatency_NegativeIgnored — отрицательное время: часы не дают
+// назад; наблюдение не должно портить гистограмму (fail-closed на входе).
+func TestPublishLatency_NegativeIgnored(t *testing.T) {
+	h := NewPublishLatency()
+	h.Observe(-1)
+	_, sum, count := h.Snapshot()
+	require.Zero(t, sum)
+	require.Zero(t, count)
+}
+
+// TestPublishLatency_Concurrent — гонка: 100 горутин наблюдают значение
+// 0.001; оно ≤ le во всех бакетах, поэтому каждый бакет = count = n.
+func TestPublishLatency_Concurrent(t *testing.T) {
+	h := NewPublishLatency()
+	const n = 100
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.Observe(0.001)
+		}()
+	}
+	wg.Wait()
+	counts, _, count := h.Snapshot()
+	require.Equal(t, int64(n), count)
+	for _, c := range counts {
+		require.Equal(t, int64(n), c)
+	}
+}
+
+// TestDLQCounter — арифметика и экспорт ep_dlq_total: счётчик успешных
+// публикаций в DLQ, растёт всегда, не убывает; пустой отдаёт 0.
+func TestDLQCounter(t *testing.T) {
+	c := NewDLQ()
+	require.Zero(t, c.Snapshot())
+
+	c.Inc()
+	c.Inc()
+	c.Inc()
+	require.Equal(t, int64(3), c.Snapshot())
+
+	var b strings.Builder
+	c.WritePrometheus(&b)
+	out := b.String()
+	require.Contains(t, out, "# HELP ep_dlq_total ")
+	require.Contains(t, out, "# TYPE ep_dlq_total counter")
+	require.Contains(t, out, "ep_dlq_total 3")
+
+	var bEmpty strings.Builder
+	NewDLQ().WritePrometheus(&bEmpty)
+	require.Contains(t, bEmpty.String(), "ep_dlq_total 0")
+}
+
+// TestLagGauge — gauge-семантика: Set выставляет значение целиком
+// (опросчик), а не инкрементирует. Экспорт — TYPE gauge с именем серии.
+func TestLagGauge(t *testing.T) {
+	consumer := NewLagGauge(MetricConsumerLag)
+	dlq := NewLagGauge(MetricDlqLag)
+	require.Zero(t, consumer.Snapshot())
+	require.Zero(t, dlq.Snapshot())
+
+	consumer.Set(7)
+	dlq.Set(1)
+	require.Equal(t, int64(7), consumer.Snapshot())
+	require.Equal(t, int64(1), dlq.Snapshot())
+
+	var b strings.Builder
+	consumer.WritePrometheus(&b)
+	out := b.String()
+	require.Contains(t, out, "# HELP ep_consumer_lag ")
+	require.Contains(t, out, "# TYPE ep_consumer_lag gauge")
+	require.Contains(t, out, "ep_consumer_lag 7")
+
+	var bDlq strings.Builder
+	dlq.WritePrometheus(&bDlq)
+	require.Contains(t, bDlq.String(), "ep_dlq_lag 1")
+}
+
+// TestStoreBatchSize_Observe_Cumulative — гистограмма размеров батчей:
+// cumulative-бакеты; сумма — сумма размеров; 300 (вне последнего бакета)
+// попадает только в +Inf. Наблюдения: 1, 10, 10, 300.
+// Ожидаемые cumulative-счётчики: [1,1,2,2,2,2,2], sum 321, count 4.
+func TestStoreBatchSize_Observe_Cumulative(t *testing.T) {
+	h := NewStoreBatchSize()
+	h.Observe(1)
+	h.Observe(10)
+	h.Observe(10)
+	h.Observe(300)
+
+	counts, sum, count := h.Snapshot()
+	require.Equal(t, []int64{1, 1, 3, 3, 3, 3, 3}, counts)
+	require.Equal(t, int64(321), sum)
+	require.Equal(t, int64(4), count)
+
+	var b strings.Builder
+	h.WritePrometheus(&b)
+	out := b.String()
+	require.Contains(t, out, "# HELP ep_store_batch_size ")
+	require.Contains(t, out, "# TYPE ep_store_batch_size histogram")
+	require.Contains(t, out, `ep_store_batch_size_bucket{le="1"} 1`)
+	require.Contains(t, out, `ep_store_batch_size_bucket{le="+Inf"} 4`)
+	require.Contains(t, out, "ep_store_batch_size_sum 321")
+	require.Contains(t, out, "ep_store_batch_size_count 4")
+}
+
+// TestStoreBatchSize_NegativeIgnored — отрицательный размер: fail-closed.
+func TestStoreBatchSize_NegativeIgnored(t *testing.T) {
+	h := NewStoreBatchSize()
+	h.Observe(-1)
+	_, sum, count := h.Snapshot()
+	require.Zero(t, sum)
+	require.Zero(t, count)
+}
+
+// TestAggregate — единый /metrics: несколько экспортеров подряд, серии
+// не пересекаются; nil-части пропускаются без паники.
+func TestAggregate(t *testing.T) {
+	ingested := NewIngested()
+	ingested.IncOK()
+	dedup := NewDedup()
+	dedup.IncDuplicate()
+
+	agg := NewAggregate(ingested, nil, dedup)
+	var b strings.Builder
+	agg.WritePrometheus(&b)
+	out := b.String()
+
+	require.Contains(t, out, `ep_ingested_total{status="ok"} 1`)
+	require.Contains(t, out, `ep_dedup_total{result="duplicate"} 1`)
+	require.NotContains(t, out, "\n\n") // склейка без лишних пустых строк
+
+	// Пустой aggregate — валидный пустой экспорт (не паника).
+	var bEmpty strings.Builder
+	NewAggregate().WritePrometheus(&bEmpty)
+	require.Empty(t, bEmpty.String())
+}
+
+// TestHandler_Exporter — Handler принимает любой Exporter: единый /metrics
+// (Aggregate) возвращает 200 и обе серии.
+func TestHandler_Exporter(t *testing.T) {
+	ingested := NewIngested()
+	dedup := NewDedup()
+	dedup.IncAcquired()
+	agg := NewAggregate(ingested, dedup)
+
+	rec := httptest.NewRecorder()
+	Handler(agg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	require.Contains(t, body, `ep_ingested_total{status="ok"} 0`)
+	require.Contains(t, body, `ep_dedup_total{result="acquired"} 1`)
 }

@@ -1,6 +1,7 @@
 package testkit
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -65,6 +66,24 @@ func (x *Toxi) KafkaProxy(t *testing.T, target string) (*client.Proxy, string) {
 	return p, net.JoinHostPort("127.0.0.1", port)
 }
 
+// FixedKafkaProxy — прокси на фиксированном порту хаос-стенда к брокеру,
+// который анонсирует именно этот порт: прокси — единственный канал
+// (дев-стенд не подходит: клиент переключается на advertised-адрес мимо
+// прокси). target — изнутри сети стенда (например, "kafka:9092").
+func (x *Toxi) FixedKafkaProxy(t *testing.T, port int, target string) *client.Proxy {
+	t.Helper()
+	name := fmt.Sprintf("ep-matrix-%d", port)
+	if p0, err0 := x.c.Proxy(name); err0 == nil {
+		_ = p0.Delete() // чистка от прошлого прогона; отсутствие не ошибка
+	}
+	p, err := x.c.CreateProxy(name, fmt.Sprintf("0.0.0.0:%d", port), target)
+	require.NoError(t, err, "создание фиксированного прокси %q на %d → %s", name, port, target)
+	t.Cleanup(func() {
+		_ = p.Delete()
+	})
+	return p
+}
+
 // Cut полностью закрывает вход прокси: клиенты получают отказ в соединении.
 // Это самый грубый и самый детерминированный сетевой отказ — не hang и не
 // частичный битый пакет, а ясная недоступность.
@@ -79,11 +98,28 @@ func (x *Toxi) Restore(t *testing.T, p *client.Proxy) {
 	require.NoError(t, p.Enable(), "включение прокси %q", p.Name)
 }
 
+// CutHard — полный разрыв канала: прокси удаляется с API — активные
+// соединения закрываются, dial возвращает refused (в отличие от Cut,
+// который рвёт только вход для новых соединений). Настоящий эквивалент
+// смерти брокера для живых клиентов.
+func (x *Toxi) CutHard(t *testing.T, p *client.Proxy) {
+	t.Helper()
+	require.NoError(t, p.Delete(), "удаление прокси %q", p.Name)
+}
+
+// RestoreHard — пересоздание прокси с теми же именем, listen-портом и
+// upstream: клиенты переподключаются на тот же адрес сами.
+func (x *Toxi) RestoreHard(t *testing.T, p *client.Proxy) {
+	t.Helper()
+	_, err := x.c.CreateProxy(p.Name, p.Listen, p.Upstream)
+	require.NoError(t, err, "пересоздание прокси %q", p.Name)
+}
+
 // AddLatency задерживает каждый пакет на delay — тормоз, но не разрыв.
 // Для сценариев «долго отвечает, но отвечает» (backpressure, ретраи П18).
 func (x *Toxi) AddLatency(t *testing.T, p *client.Proxy, name string, delayMs int) {
 	t.Helper()
-	_, err := p.AddToxic(name, "downstream", "latency", 1.0, client.Attributes{
+	_, err := p.AddToxic(name, "latency", "downstream", 1.0, client.Attributes{
 		"latency": delayMs,
 	})
 	require.NoError(t, err, "добавление токсика latency(%d ms) к %q", delayMs, p.Name)

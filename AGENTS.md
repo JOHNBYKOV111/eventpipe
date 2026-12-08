@@ -275,6 +275,67 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   без дублей; процессный kill-тест в internal/consume не переносить —
   main_test-хелперы из другого каталога недоступны.
 
+## П25 — OTel-трейсинг (закрыт)
+
+- **Связка через Kafka-headers**: PublishBatch публикует все события батча в
+  одном контексте → один traceparent в headers каждой записи (produce
+  кладёт `traceparent` рядом с `event_id`). consume.batch восстанавливает
+  контекст из headers первой записи батча (v1-решение: все события одного
+  publish-запроса — один трейс); store.batch вкладывается в consume.batch
+  (обёртка store-хендлера cmd/consumerd).
+- **Спаны**: `produce.Publish` (event_id, source, messaging.*),
+  `consume.batch` (events.count), `store.batch` (events.count,
+  event.ids). Ошибки — span.SetStatus(codes.Error, ...).
+- **Провайдер** (internal/obs/tracing): Setup — otlptracehttp
+  (OTEL_EXPORTER_OTLP_ENDPOINT, дефолт localhost:4318, insecure,
+  resource ServiceName/Version), Batcher, W3C propagator
+  (TraceContext+Baggage), otel.SetTracerProvider глобально; Shutdown —
+  flush экспортёра, defer последним в run() cmd/{ingestd,consumerd}.
+- **OTel Logs — Б6 (критерий не выполнен, проверен фактом)**: godoc
+  otel/log чистый, но в актуальных релизах открытые breaking-изменения
+  (тел/атрибутов на attribute.Value/KeyValue — затронуты otel/log,
+  logtest, sdk/log), API+SDK только RC (v1.47.0-rc.1), стабильных
+  гарантий v1 нет. Перенос зафиксирован.
+- **Ограничение v1**: poison-путь — «вылечившаяся» запись после успешного
+  повторного декода (Handler(ctx, []Consumed{ev}) внутри poisonToDLQ)
+  остаётся вне трейсового контекста: её спаны не связаны с трейсом
+  батча. Нормальный путь и DLQ-отказ — в контексте.
+- **e2e**: TestTraceConvergence (real-only): publish → consume → store
+  против реального стенда; реальный Jaeger all-in-one в
+  docker-compose.yml (OTLP 4318, UI/API 16686); polling GET /api/traces
+  → трейс с тремя спанами (produce.Publish, consume.batch, store.batch)
+  найден — спаны связаны в один traceID.
+
+## П27 — наблюдаемость и постмортем инцидента (закрыт)
+
+- **Назначение метрик однозначно** (правило для всех алертов): лаг —
+  только `ep_consumer_lag`, DLQ-алерт — только рост `ep_dlq_lag`.
+  `ep_dlq_total` в алерты не берётся: он не обнуляется после ручного
+  разбора, алерт на абсолют звенел бы вечно. Новые алерты — по той же
+  схеме (см. README, П27).
+- **Проверка потери данных при инцидентах**: сверка count в Postgres с
+  закоммиченным оффсетом Kafka. count ≥ оффсет — норма (окно коммита,
+  «в полёте»); count < оффсет — реальная потеря, разбор обязательен.
+  Дубли в расхождении гасятся дедупом (П17) — дубль не потеря.
+- **Замеры производительности — только после разогрева**: первый замер
+  на холодном консюмере дал ~35/с, рабочий режим — ~250–300/с
+  (буфер флеша наполняется по таймеру). Любой замер скорости в
+  постмортемах и бенчмарках фиксировать вместе с фазой (холодный/
+  разогретый) — иначе число в README вводит в заблуждение.
+- **Долгоживущие процессы — не из интерактивной сессии**: ingestd/
+  consumerd/loadgen, запущенные голой командой в терминале, гибнут
+  вместе с сессией (инцидент П27: consumerd умер вместе с терминалом
+  при простое Postgres). Поднимать через `nohup`/`tmux` или как
+  сервисы compose; в командах восстановления README — только такой
+  способ запуска.
+- **loadgen требует dev-ключ**: без `-key` ingestd отвечает
+  Unauthenticated. Ключ берётся из конфига (dev: `epk-dev-123`,
+  `configs/config.example.yaml`) — это не секрет, но каноническая
+  команда запуска фиксируется в README, не переизобретается по флагам.
+- **Незаполненные партиции — не инцидент**: `-` в kafka-consumer-groups
+  означает «группа не коммитила в партицию», LOG-END-OFFSET 0 — «в
+  партиции не было сообщений». Инцидент — только растущий LAG.
+
 ## Долги (не забыть)
 
 - README-абзац о дубликатах (П12, отложен).

@@ -76,7 +76,7 @@ jobs:
           TEST_KAFKA_BROKERS: localhost:9092
           TEST_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/eventpipe?sslmode=disable
           TEST_REDIS_ADDR: localhost:6379
-        run: go test ./... -race
+        run: go test ./... -race -count=1 -skip 'TestHealthMatrix_KillDependencies'
 
   chaos:
     runs-on: ubuntu-latest

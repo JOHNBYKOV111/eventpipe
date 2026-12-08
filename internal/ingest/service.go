@@ -5,6 +5,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,6 +23,10 @@ type Service struct {
 	// metrics — счётчик ep_ingested_total (П8). nil допустим:
 	// Health-only режим и существующие тесты работают как раньше.
 	metrics *metrics.IngestedCounter
+
+	// lat — гистограмма ep_publish_latency_seconds (П24). nil допустим:
+	// Health-only режим и старые тесты без замера длительности.
+	lat *metrics.PublishLatency
 }
 
 // NewService собирает границу публикации. Продюсер уже сконфигурирован
@@ -34,6 +39,13 @@ func NewService(p *produce.Producer) *Service {
 // *Service — для цепочки в wiring. nil отключает счётчик.
 func (s *Service) WithMetrics(c *metrics.IngestedCounter) *Service {
 	s.metrics = c
+	return s
+}
+
+// WithLatency подключает гистограмму длительности публикации (П24).
+// Возвращает тот же *Service — для цепочки в wiring. nil отключает замер.
+func (s *Service) WithLatency(h *metrics.PublishLatency) *Service {
+	s.lat = h
 	return s
 }
 
@@ -114,7 +126,14 @@ func (s *Service) publishGrouped(ctx context.Context, events []*eventpipev1.Even
 			group[k] = payloads[i]
 		}
 
+		// П24: замер длительности публикации группы — по итогу вызова
+		// (включая ретраи П5), до разборов err: неудачная публикация тоже
+		// время клиента заняла — она в гистограмме, а не «исчезла молча».
+		start := time.Now()
 		sts, err := s.producer.PublishBatch(ctx, src, group)
+		if s.lat != nil {
+			s.lat.Observe(time.Since(start).Seconds())
+		}
 		if err != nil {
 			// Batch-ошибка (инфраструктура): не опубликовано ничего —
 			// вся группа идёт в err (П8), затем err наверх: граница

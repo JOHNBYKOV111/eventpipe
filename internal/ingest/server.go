@@ -58,6 +58,16 @@ func (s *Server) WithMetrics(c *metrics.IngestedCounter) *Server {
 	return s
 }
 
+// WithLatency подключает замер латентности публикаций (П24) к внутреннему
+// Service. Возвращает тот же *Server — для цепочки в wiring. В Health-only
+// режиме (svc == nil) метод корректен: замеру некуда подключиться.
+func (s *Server) WithLatency(l *metrics.PublishLatency) *Server {
+	if s.svc != nil {
+		s.svc.WithLatency(l)
+	}
+	return s
+}
+
 // Register регистрирует сервис на gRPC-сервере.
 func (s *Server) Register(g *grpc.Server) {
 	eventpipev1.RegisterEventPipeServer(g, s)
@@ -89,8 +99,8 @@ func (s *Server) PublishBatch(
 // NewGRPCServer собирает gRPC-сервер с полной цепочкой интерсепторов.
 func NewGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append(opts,
-		grpc.ChainUnaryInterceptor(RecoverUnaryInterceptor, RequestIDUnaryInterceptor),
-		grpc.ChainStreamInterceptor(RecoverStreamInterceptor, RequestIDStreamInterceptor),
+		grpc.ChainUnaryInterceptor(RecoverUnaryInterceptor, TraceUnaryInterceptor(), RequestIDUnaryInterceptor),
+		grpc.ChainStreamInterceptor(RecoverStreamInterceptor, TraceStreamInterceptor(), RequestIDStreamInterceptor),
 	)...)
 }
 

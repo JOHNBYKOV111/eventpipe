@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eventpipe-config
+  namespace: eventpipe
+  labels:
+    app.kubernetes.io/part-of: eventpipe
+data:
+  kafka-brokers: "eventpipe-kafka-bootstrap.eventpipe.svc.cluster.local:9092"
+  kafka-topic: "events"
+  kafka-group-id: "eventpipe-consumer"
+  redis-addr: "eventpipe-redis.eventpipe.svc.cluster.local:6379"
+  otlp-endpoint: "http://eventpipe-jaeger-collector.eventpipe.svc.cluster.local:4318"
+  tracing-enabled: "true"
+  postgres-host: "eventpipe-postgres.eventpipe.svc.cluster.local"
+  postgres-port: "5432"
+  postgres-db: "eventpipe"
+  postgres-user: "postgres"
+  flush-interval-seconds: "2"
+  batch-size: "100"

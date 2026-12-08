@@ -11,7 +11,7 @@ metrics_port: 9090
 # Значение задаётся через config.yaml в реальном окружении или через env:
 # EVENTPIPE_AUTH_DEV_KEY. Пример ключа для локального запуска:
 #   EVENTPIPE_AUTH_DEV_KEY=epk-dev-local-change-me-0123456789abcdef
-auth: {}
+auth: {dev_key: ""}
 
 # --- Kafka ---
 kafka:
@@ -56,9 +56,9 @@ kafka:
 # --- PostgreSQL ---
 postgres:
   # DSN для pgxpool
-  dsn: "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  dsn: "postgres://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable"
   # DSN для миграций (golang-migrate)
-  migrate_dsn: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  migrate_dsn: "pgx5://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable"
   max_conns: 20
 
 # --- Redis ---

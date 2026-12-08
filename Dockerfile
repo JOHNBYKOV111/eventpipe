@@ -1,12 +1,12 @@
-# syntax=docker/dockerfile:1
-
 FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/ingestd ./cmd/ingestd \
- && CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/consumerd ./cmd/consumerd
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download \
+ && CGO_ENABLED=0 go build -p=4 -ldflags="-s -w" -o /out/ingestd ./cmd/ingestd \
+ && CGO_ENABLED=0 go build -p=4 -ldflags="-s -w" -o /out/consumerd ./cmd/consumerd
 
 FROM scratch
 COPY --from=build /out/ingestd /ingestd

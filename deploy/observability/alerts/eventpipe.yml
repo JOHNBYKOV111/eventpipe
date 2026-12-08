@@ -1,0 +1,35 @@
+groups:
+  - name: eventpipe
+    rules:
+      - alert: ConsumerLagHigh
+        expr: ep_consumer_lag > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Лаг основного конвейера > 10 000"
+          description: "ep_consumer_lag={{ $value }}: консьюмер отстаёт от топика (Σ end−committed по партициям)."
+
+      - alert: IngestErrorRateHigh
+        expr: >
+          sum(rate(ep_ingested_total{status="err"}[5m]))
+            / clamp_min(sum(rate(ep_ingested_total[5m])), 0.001) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Доля ошибок ingest > 1%"
+          description: "rate(ep_ingested_total{status=err}) / rate(всех) = {{ $value }}. Делим на все события (ok+err); clamp_min страхует от деления на ноль в тишине."
+
+      # Рост глубины DLQ за окно — сигнализирует «в DLQ что-то накапливается».
+      # Не ep_dlq_total: он растёт всегда и не обнуляется после ручного разбора —
+      # алерт на абсолют звенел бы вечно. ep_dlq_total — для разбора темпов
+      # поступления на дашборде.
+      - alert: DlqLagGrowing
+        expr: increase(ep_dlq_lag[5m]) > 50
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DLQ накапливается"
+          description: "ep_dlq_lag вырос на {{ $value }} за 5 минут — записи идут в events.dlq, нужен разбор."

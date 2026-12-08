@@ -42,12 +42,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"golang.org/x/sync/errgroup"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/johnbykov1989/eventpipe/internal/eventpipev1"
+	"github.com/johnbykov1989/eventpipe/internal/obs/tracing"
 	"github.com/johnbykov1989/eventpipe/internal/retry"
 )
 
@@ -405,6 +411,29 @@ func (c *Consumer) graceAbort(ctx context.Context) bool {
 // перечитает батч целиком, дедуп П17 погасит повторы нормальных.
 func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 	for recs := range w.ch {
+		// П25: сквозной трейс. Все события батча одного publish-запроса
+		// несут один traceparent (v1-решение) — контекст берём из заголовков
+		// первой записи; спан consume.batch вкладывается в publish-спан.
+		tp := make(map[string][]byte, 1)
+		for _, r := range recs {
+			if r == nil {
+				continue
+			}
+			found := false
+			for _, h := range r.Headers {
+				if h.Key == tracing.TraceparentHeader {
+					tp[h.Key] = h.Value
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		tracer := otel.Tracer("eventpipe/consume")
+		bctx, span := tracer.Start(tracing.ExtractTrace(ctx, tp), "consume.batch",
+			trace.WithAttributes(attribute.Int("events.count", len(recs))))
 		consumed := make([]Consumed, 0, len(recs))
 		pending := make([]*kgo.Record, 0)
 		var last *kgo.Record
@@ -426,9 +455,11 @@ func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 			last = r
 		}
 		if len(consumed) > 0 {
-			if err := c.opts.Handler(ctx, consumed); err != nil {
+			if err := c.opts.Handler(bctx, consumed); err != nil {
+				span.SetStatus(codes.Error, err.Error())
 				if c.graceAbort(ctx) {
 					c.interrupted.Add(1)
+					span.End()
 					return nil
 				}
 				return fmt.Errorf("consume: партиция %d: обработчик: %w", part, err)
@@ -443,6 +474,7 @@ func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 			if err := c.poisonToDLQ(ctx, part, r); err != nil {
 				if c.graceAbort(ctx) {
 					c.interrupted.Add(1)
+					span.End()
 					return nil
 				}
 				return err
@@ -458,6 +490,7 @@ func (c *Consumer) runWorker(ctx context.Context, part int32, w *worker) error {
 			c.procEpo[part] = last.LeaderEpoch
 		}
 		c.procMu.Unlock()
+		span.End()
 	}
 	return nil
 }

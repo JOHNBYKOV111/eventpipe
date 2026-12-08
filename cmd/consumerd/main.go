@@ -26,6 +26,11 @@
 // не потеряны: рестарт перечитает их, дедуп П17 отсечёт повторы.
 // DLQ-писатель синхронен (ProduceSync) — его буфер к закрытию пуст,
 // flush-фазы не требует.
+// П24: наблюдаемость поверх швов consume (obs.go): ep_dlq_total —
+// обёртка DLQ-писателя, ep_store_batch_size — обёртка хендлера,
+// ep_consumer_lag / ep_dlq_lag — опросчик lag через kadm поверх DLQ-клиента
+// (второе подключение к Kafka не заводим). Единый /metrics: все серии
+// consumerd через metrics.Aggregate.
 package main
 
 import (
@@ -45,7 +50,9 @@ import (
 	"github.com/johnbykov1989/eventpipe/internal/config"
 	"github.com/johnbykov1989/eventpipe/internal/consume"
 	"github.com/johnbykov1989/eventpipe/internal/dedup"
+	"github.com/johnbykov1989/eventpipe/internal/obs/health"
 	"github.com/johnbykov1989/eventpipe/internal/obs/metrics"
+	"github.com/johnbykov1989/eventpipe/internal/obs/tracing"
 	"github.com/johnbykov1989/eventpipe/internal/produce"
 	"github.com/johnbykov1989/eventpipe/internal/retry"
 	"github.com/johnbykov1989/eventpipe/internal/store"
@@ -63,6 +70,22 @@ func main() {
 func run() error {
 	configPath := flag.String("config", "", "путь к YAML-конфигу")
 	flag.Parse()
+
+	// П25: трейсинг. Экспорт — OTLP/HTTP в Jaeger (endpoint из
+	// OTEL_EXPORTER_OTLP_ENDPOINT, по умолчанию localhost:4318). Shutdown —
+	// defer: выполнится последним в run(), после всех прочих закрытий —
+	// flush остатков батчера экспортёра.
+	tp, err := tracing.Setup(context.Background(), "consumerd", "v1")
+	if err != nil {
+		return fmt.Errorf("consumerd: tracing: %w", err)
+	}
+	defer func() {
+		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := tracing.Shutdown(shCtx, tp); serr != nil {
+			slog.Warn("consumerd: tracing shutdown", "err", serr)
+		}
+	}()
 
 	// Обработчик сигналов ставим ДО любого вывода (П0): тесты следят за
 	// стартовой строкой лога и шлют SIGTERM сразу после неё.
@@ -120,6 +143,13 @@ func run() error {
 
 	dedupMetrics := metrics.NewDedup()
 
+	// П24: объекты метрик consumerd — один на процесс: обёртки инкрементируют,
+	// опросчик lag выставляет gauge, serveMetrics экспортирует всё агрегатом.
+	dlqCounter := metrics.NewDLQ()
+	storeBatch := metrics.NewStoreBatchSize()
+	consumerLag := metrics.NewLagGauge(metrics.MetricConsumerLag)
+	dlqLag := metrics.NewLagGauge(metrics.MetricDlqLag)
+
 	// П19: DLQ-писатель против реального Kafka. Отдельный kgo-клиент:
 	// DLQ-публикация не должна зависеть от жизненного цикла других
 	// компонентов (клиент живёт столько же, сколько консюмер). Пинг
@@ -143,7 +173,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("consumerd: dlq writer: %w", err)
 	}
-	poisonQ, err := consume.NewPoisonQueue(cfg.DLQ.MaxRetries, dlqWriter)
+	// П24: считающий писатель — шов без правки consume (правило 2):
+	// consume по-прежнему принимает consume.DLQWriter, инкремент
+	// ep_dlq_total — только по подтверждению публикации.
+	poisonQ, err := consume.NewPoisonQueue(cfg.DLQ.MaxRetries, dlqCountWriter{inner: dlqWriter, c: dlqCounter})
 	if err != nil {
 		return fmt.Errorf("consumerd: poison queue: %w", err)
 	}
@@ -169,14 +202,19 @@ func run() error {
 	// П21: ShutdownTimeout из секции kafka.consumer — лимит дожима
 	// in-flight после SIGTERM: воркеры доделывают батчи, превышение —
 	// логируется владельцем, прерванные батчи доедут после рестарта.
+	// П24: observer-обёртка вокруг всего хендлера: ep_store_batch_size —
+	// размер батча партиции, доставленного в хранилище, до передачи вниз.
 	consumer, err := consume.New(consume.Options{
 		Brokers: cfg.Kafka.Brokers,
 		Topic:   cfg.Kafka.Topic,
 		GroupID: cfg.Kafka.GroupID,
-		Handler: consume.NewDedupFilter(
-			dedup.NewClient(rdb, time.Duration(cfg.Redis.DedupTTL)),
-			dedupMetrics,
-			consume.NewStoreHandler(repo.NewBatcher(pool)),
+		Handler: traceStoreHandler(observeStoreBatch(storeBatch,
+			consume.NewDedupFilter(
+				dedup.NewClient(rdb, time.Duration(cfg.Redis.DedupTTL)),
+				dedupMetrics,
+				consume.NewStoreHandler(repo.NewBatcher(pool)),
+			),
+		),
 		),
 		Poison:          poisonQ,
 		PoisonRetry:     poisonRetry,
@@ -188,10 +226,34 @@ func run() error {
 		return fmt.Errorf("consumerd: consumer: %w", err)
 	}
 
-	// П17: экспорт дедуп-метрик на /metrics. Bind-ошибка не роняет
+	// П24: опросчик lag поверх существующего DLQ-клиента: kadm-запросы
+	// (end/start/committed offsets) идут по тем же соединениям — второй
+	// пул не заводим. Ошибка опроса не роняет консюмер (метрики — не путь
+	// данных), gauge держит последнее значение.
+	go newLagPoller(dlqClient,
+		cfg.Kafka.Topic,
+		cfg.Kafka.GroupID,
+		cfg.DLQ.Topic,
+		consumerLag, dlqLag, logger,
+	).Run(ctx)
+
+	// П17/П24: единый /metrics — все серии consumerd одним агрегатом:
+	// дедуп (П17), DLQ и размеры батчей и lag (П24). Bind-ошибка не роняет
 	// конвейер (Warn, осознанно): metrics — наблюдаемость, а не путь
 	// данных; порт может быть занят в тестовом окружении вторым сервисом.
-	go serveMetrics(ctx, cfg.MetricsPort, dedupMetrics, logger)
+	// П26: health-матрица зависимостей: kafka (тот же kgo-клиент, что и
+	// DLQ-писатель и lag-поллер — второй пул не заводим) + redis (дедуп).
+	// 200 — все живы; 503 — хоть одна деградировала. Деградация Redis
+	// не останавливает поток (fail-open П17) — только состояние health.
+	healthM := health.NewMatrix(0,
+		health.NamedCheck{Name: "kafka", Check: kafkaCheck{cl: dlqClient}},
+		health.NamedCheck{Name: "redis", Check: redisCheck{r: rdb}},
+	)
+
+	go serveMetrics(ctx, cfg.MetricsPort,
+		metrics.NewAggregate(dedupMetrics, dlqCounter, storeBatch, consumerLag, dlqLag),
+		healthM,
+		logger)
 
 	runDone := make(chan error, 1)
 	go func() { runDone <- consumer.Run(ctx) }()
@@ -226,15 +288,13 @@ func run() error {
 	return nil
 }
 
-// serveMetrics — HTTP-сервер дедуп-метрик: ep_dedup_total{result} и
-// ep_dedup_failures_total в exposition-формате. Завершается по отмене ctx
-// (graceful shutdown консюмера), ошибки Accept — только лог.
-func serveMetrics(ctx context.Context, port int, dc *metrics.DedupCounter, logger *slog.Logger) {
+// serveMetrics — HTTP-сервер единого /metrics (П17/П24): все серии
+// consumerd в exposition-формате через Exporter (Aggregate). Завершается
+// по отмене ctx (graceful shutdown консюмера), ошибки Accept — только лог.
+func serveMetrics(ctx context.Context, port int, exp metrics.Exporter, healthM http.Handler, logger *slog.Logger) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		dc.WritePrometheus(w)
-	})
+	mux.Handle("/metrics", metrics.Handler(exp))
+	mux.Handle("/healthz", healthM)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
