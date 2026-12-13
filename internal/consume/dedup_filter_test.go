@@ -3,8 +3,9 @@
 //  1. acquired — событие проходит в next-хендлер;
 //  2. duplicate — отбрасывается до хранилища, next не вызывается;
 //  3. fail-open — реальный отказ Redis (dial refused на закрытый порт,
-//     не мок) не блокирует поток: события уходят в next, метрика
-//     деградации растёт.
+//     не мок) не блокирует поток: батч целиком уходит в next, метрика
+//     деградации инкрементируется один раз на батч (гранулярность
+//     fail-open после перехода на AcquireBatch).
 //
 // Плюс компенсация: acquired-ключ ставится до записи — при ошибке next
 // фильтр обязан DEL'ить ключи, иначе повторная доставка потеряла бы
@@ -115,15 +116,17 @@ func TestDedupFilter_NextNotCalledOnAllDuplicates(t *testing.T) {
 
 // TestDedupFilter_FailOpenOnRedisUnavailable — ветка 3: реальный отказ
 // Redis (dial refused — порт 1, ни один процесс там не слушает; это
-// настоящий сетевой отказ, а не мок). Поток не блокируется: события
-// проходят в next, метрика деградации растёт, ошибки наверх нет.
+// настоящий сетевой отказ, а не мок). Поток не блокируется: батч целиком
+// проходит в next одним вызовом, метрика деградации инкрементируется
+// один раз на батч (гранулярность fail-open после перехода на
+// AcquireBatch), ошибки наверх нет.
 func TestDedupFilter_FailOpenOnRedisUnavailable(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 
-	// deadRedis — реальный клиент к реально закрытому адресу: каждый
-	// Acquire даст dial refused.
+	// deadRedis — реальный клиент к реально закрытому адресу: батчевый
+	// AcquireBatch даст dial refused на весь батч сразу.
 	deadRedis := redis.NewClient(&redis.Options{
 		Addr:         "127.0.0.1:1",
 		DialTimeout:  time.Second,
@@ -144,7 +147,7 @@ func TestDedupFilter_FailOpenOnRedisUnavailable(t *testing.T) {
 	for i, seen := range next.seen {
 		require.Equal(t, events[i].Event.Id, seen.Event.Id, "порядок и состав батча сохранены")
 	}
-	require.EqualValues(t, 3, m.failOpen.Load(), "метрика деградации должна расти")
+	require.EqualValues(t, 1, m.failOpen.Load(), "fail-open батчевый: один roundtrip на батч — один инкремент")
 	require.Zero(t, m.acquired.Load())
 }
 

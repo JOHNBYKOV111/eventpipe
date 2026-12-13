@@ -7,7 +7,7 @@ on:
     branches: [ main ]
 
 jobs:
-  unit:
+  tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -71,12 +71,12 @@ jobs:
         with:
           version: latest
 
-      - name: Run unit tests
+      - name: Run tests
         env:
           TEST_KAFKA_BROKERS: localhost:9092
           TEST_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/eventpipe?sslmode=disable
           TEST_REDIS_ADDR: localhost:6379
-        # TestHealthMatrix_KillDependencies — требует toxiproxy (chaos-джоб).
+        # TestHealthMatrix_KillDependencies — требует toxiproxy (chaos-джоба).
         # TestTraceConvergence — требует Jaeger (есть только в локальном компоузе).
         run: go test ./... -race -count=1 -skip 'TestHealthMatrix_KillDependencies|TestTraceConvergence'
 

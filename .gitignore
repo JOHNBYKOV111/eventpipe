@@ -1,7 +1,17 @@
+# бинари
 /bin/
+/ingestd
+/consumerd
+
+# тестовые артефакты
 *.test
 *.out
 coverage.*
+
+# IDE
 .idea/
 .vscode/
-/ingestd
+
+# soak / load артефакты
+goroutines.log
+lg_*.json

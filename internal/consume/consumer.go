@@ -38,6 +38,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"golang.org/x/sync/errgroup"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -66,14 +69,17 @@ type Consumed struct {
 }
 
 // wireEvent — проводной формат события в Kafka, тот же, что пишет
-// produce.eventsJSON: id, type, payload (JSON), metadata.
-// occurred_at в проводной формат v1 не входит — в БД NULL; осознанное
-// ограничение v1, фиксируется в AGENTS.md.
+// eventsJSON в ingest: id, type, occurred_at (опционально),
+// payload (JSON), metadata. OccurredAt — сквозная метка события:
+// доходит до БД и делает вычислимой латентность end-to-end
+// (created_at − occurred_at); отсутствует только в записях,
+// опубликованных до введения поля.
 type wireEvent struct {
-	ID       string            `json:"id"`
-	Type     string            `json:"type"`
-	Payload  json.RawMessage   `json:"payload"`
-	Metadata map[string]string `json:"metadata"`
+	ID         string            `json:"id"`
+	Type       string            `json:"type"`
+	OccurredAt *time.Time        `json:"occurred_at,omitempty"`
+	Payload    json.RawMessage   `json:"payload"`
+	Metadata   map[string]string `json:"metadata"`
 }
 
 // Handler — обработчик батча декодированных событий одной партиции.
@@ -124,6 +130,13 @@ type Options struct {
 const (
 	workerBuf      = 1024 // буфер батчей на партицию (backpressure)
 	defaultMaxPoll = 100
+
+	// pollErrBackoff — пауза между ретраями poll после клиентской ошибки:
+	// kgo ретраит сессию группы внутренними циклами, наша пауза только
+	// страхует от тугого цикла на поверхностных ошибках.
+	pollErrBackoff = 250 * time.Millisecond
+	// pollErrLogEvery — минимальный интервал Warn об однотипных poll-ошибках.
+	pollErrLogEvery = 5 * time.Second
 )
 
 type worker struct {
@@ -146,6 +159,12 @@ type Consumer struct {
 	procEpo map[int32]int32 // leader epoch последнего обработанного батча
 
 	decodeErrs atomic.Int64
+
+	// Счётчик клиентских poll-ошибок (обрывы, смена координатора группы):
+	// пережёвываются ретраем, но не молча — видны в PollErrors().
+	pollErrs atomic.Int64
+	// Анти-спам журнала: unix-nano последнего Warn о poll-ошибке.
+	lastPollErrLog atomic.Int64
 
 	// П21: дожим in-flight.
 	graceExceeded atomic.Bool  // ShutdownTimeout истёк — дожим прерван
@@ -328,6 +347,12 @@ func (c *Consumer) Run(ctx context.Context) error {
 // воркеры (одна горутина на партицию). На выходе закрывает каналы
 // воркеров, чтобы они завершились: их дожидает workerWG.Wait в Run,
 // а не errgroup.
+//
+// Клиентские poll-ошибки (обрыв соединения, NOT_COORDINATOR и прочие
+// сбои сессии группы) НЕ фатальны: franz-go возвращает их наружу и
+// продолжает ретраить внутренними циклами — консюмер обязан продолжать
+// poll, иначе умирает на первом же переехавшем координаторе (П23,
+// e2e reconnect). Фатальны только ошибки воркеров/коммитера.
 func (c *Consumer) pollLoop(ctx context.Context) error {
 	defer c.closeWorkers()
 	maxPoll := c.opts.MaxPollRecords
@@ -343,7 +368,14 @@ func (c *Consumer) pollLoop(ctx context.Context) error {
 			return nil
 		}
 		if err := fetches.Err(); err != nil {
-			return fmt.Errorf("consume: poll: %w", err)
+			c.pollErrs.Add(1)
+			c.notePollErr(err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(pollErrBackoff):
+			}
+			continue
 		}
 		var ferr error
 		fetches.EachError(func(_ string, _ int32, err error) {
@@ -367,6 +399,27 @@ func (c *Consumer) pollLoop(ctx context.Context) error {
 			return ferr
 		}
 	}
+}
+
+// notePollErr — Warn о клиентской poll-ошибке не чаще pollErrLogEvery:
+// kgo возвращает ошибку на каждый poll, спамить журнал не годится
+// (П21-принцип: сбой не исчезает молча, но и не тонет в повторах).
+func (c *Consumer) notePollErr(err error) {
+	now := time.Now().UnixNano()
+	last := c.lastPollErrLog.Load()
+	if last != 0 && now-last < pollErrLogEvery.Nanoseconds() {
+		return
+	}
+	if !c.lastPollErrLog.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("consume: ошибка poll, продолжаю с ретраем", "err", err)
+}
+
+// PollErrors — сколько клиентских poll-ошибок пережёвано ретраем
+// (для метрик и тестов: сбой сессии группы виден, но не молчит).
+func (c *Consumer) PollErrors() int64 {
+	return c.pollErrs.Load()
 }
 
 // dispatch кладёт батч партиции в воркер. Если воркера уже нет (партиция
@@ -546,6 +599,10 @@ func (c *Consumer) poisonToDLQ(ctx context.Context, part int32, r *kgo.Record) e
 // Версионный gate (П19): metadata.schema_version — 1 или отсутствует
 // (записи П14 совместимы). Неизвестная версия — реальная ветка
 // декодера: маркер ErrUnknownSchema → причина DLQReasonUnknownSchema.
+//
+// OccurredAt из проводного JSON (если есть) прокидывается в proto-событие:
+// дальше handler.go мапит её в repo и БД. Записи без occurred_at
+// (опубликованные до введения поля) дают nil — в БД NULL.
 func decodeRecord(r *kgo.Record) (Consumed, error) {
 	var wire wireEvent
 	if err := json.Unmarshal(r.Value, &wire); err != nil {
@@ -558,13 +615,18 @@ func decodeRecord(r *kgo.Record) (Consumed, error) {
 	if v, ok := wire.Metadata["schema_version"]; ok && v != "1" {
 		return Consumed{}, fmt.Errorf("decode: %w: %q (поддерживается 1)", ErrUnknownSchema, v)
 	}
+	var occurredAt *timestamppb.Timestamp
+	if wire.OccurredAt != nil {
+		occurredAt = timestamppb.New(*wire.OccurredAt)
+	}
 	return Consumed{
 		Source: source,
 		Event: &eventpipev1.Event{
-			Id:       wire.ID,
-			Type:     wire.Type,
-			Payload:  []byte(wire.Payload),
-			Metadata: wire.Metadata,
+			Id:         wire.ID,
+			Type:       wire.Type,
+			OccurredAt: occurredAt,
+			Payload:    []byte(wire.Payload),
+			Metadata:   wire.Metadata,
 		},
 	}, nil
 }

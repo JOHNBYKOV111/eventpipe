@@ -37,6 +37,11 @@ type Server struct {
 	// svc — публикация (П6). nil в Health-only режиме (П2/П4):
 	// PublishBatch тогда fail-closed, а не паника.
 	svc *Service
+
+	// handlerLat — замер латентности хендлера
+	// (ep_ingest_handler_latency_seconds). nil — метрика не пишется
+	// (Health-only режим и тесты без wiring).
+	handlerLat *metrics.HandlerLatency
 }
 
 // New создаёт сервис — режим Health-only, как раньше.
@@ -68,6 +73,14 @@ func (s *Server) WithLatency(l *metrics.PublishLatency) *Server {
 	return s
 }
 
+// WithHandlerLatency подключает замер времени обработки PublishBatch внутри
+// хендлера (ep_ingest_handler_latency_seconds). Возвращает тот же *Server —
+// для цепочки в wiring.
+func (s *Server) WithHandlerLatency(h *metrics.HandlerLatency) *Server {
+	s.handlerLat = h
+	return s
+}
+
 // Register регистрирует сервис на gRPC-сервере.
 func (s *Server) Register(g *grpc.Server) {
 	eventpipev1.RegisterEventPipeServer(g, s)
@@ -92,6 +105,10 @@ func (s *Server) PublishBatch(
 ) (*eventpipev1.PublishBatchResponse, error) {
 	if s.svc == nil {
 		return nil, status.Error(codes.Internal, "publish not configured")
+	}
+	if s.handlerLat != nil {
+		start := time.Now()
+		defer func() { s.handlerLat.Observe(time.Since(start).Seconds()) }()
 	}
 	return s.svc.PublishBatch(ctx, req)
 }

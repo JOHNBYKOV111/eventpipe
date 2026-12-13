@@ -74,8 +74,9 @@ func (s *Service) PublishBatch(
 			"batch of %d events exceeds limit of %d", len(req.Events), produce.MaxBatchSize)
 	}
 
-	// → produce.PublishBatch: валидация per-event (П1) + публикация валидных
-	// (П4: idempotent, acks=all) + per-index статусы, включая backpressure.
+	// → produce.PublishGroups: валидация per-event (П1) + публикация всех
+	// валидных ОДНИМ ProduceSync (П4: idempotent, acks=all) + per-index
+	// статусы, включая backpressure.
 	statuses, err := s.publishGrouped(ctx, req.Events)
 	if err != nil {
 		// ErrBatchTooLarge сюда не доходит (отфильтрован выше); остальное —
@@ -89,20 +90,26 @@ func (s *Service) PublishBatch(
 }
 
 // publishGrouped — мост между контрактом v1 и продюсером. В proto-запросе
-// поля source нет (ДОПУЩЕНИЕ из П7), а продюсер требует один source на батч
-// как ключ партиции. Группируем события по type (события одного типа
-// сохраняют порядок в одной партиции) и публикуем каждую группу отдельным
-// вызовом PublishBatch. Статусы переставляются обратно в порядок входа,
+// поля source нет (ДОПУЩЕНИЕ из П7), а продюсер требует ключ партиции на
+// запись. Группируем события по type (события одного типа сохраняют порядок
+// в одной партиции) и публикуем ВСЕ группы одним вызовом PublishGroups:
+// продюсер собирает их в один синхронный ProduceSync — acks=all ждётся
+// один раз на батч, а не на группу (раньше здесь был цикл по группам с
+// PublishBatch на каждую: ~32 группы на батч давали 32 последовательных
+// сетевых раунд-трипа — это и составляло основную часть латентности
+// хендлера). Статусы возвращаются уже в порядке входа: индексы статусов
+// PublishGroups совпадают с порядком событий по группам в порядке первого
+// вхождения type — здесь они переставляются обратно в порядок входа,
 // чтобы per-index семантика П6 не зависела от разбиения на группы.
 func (s *Service) publishGrouped(ctx context.Context, events []*eventpipev1.Event) ([]produce.BatchStatus, error) {
 	payloads := eventsJSON(events)
 
 	// Группы в порядке первого вхождения type — детерминированный порядок
-	// вызовов при одинаковом входе. nil-событие даёт пустой type: геттер
-	// proto nil-safe, а пустой type бракует валидатор П1 уже внутри продюсера.
+	// записей в ProduceSync при одинаковом входе. nil-событие даёт пустой
+	// type: геттер proto nil-safe, а пустой type бракует валидатор П1
+	// уже внутри продюсера.
 	groupOf := make(map[string]int, len(events))
-	var groupSrc []string
-	var groupIdx [][]int
+	var groups []produce.Group
 	for i, ev := range events {
 		src := ""
 		if ev != nil {
@@ -110,52 +117,47 @@ func (s *Service) publishGrouped(ctx context.Context, events []*eventpipev1.Even
 		}
 		g, ok := groupOf[src]
 		if !ok {
-			g = len(groupSrc)
+			g = len(groups)
 			groupOf[src] = g
-			groupSrc = append(groupSrc, src)
-			groupIdx = append(groupIdx, nil)
+			groups = append(groups, produce.Group{Source: src})
 		}
-		groupIdx[g] = append(groupIdx[g], i)
+		groups[g].Events = append(groups[g].Events, payloads[i])
 	}
 
-	out := make([]produce.BatchStatus, len(events))
-	for g, src := range groupSrc {
-		idxs := groupIdx[g]
-		group := make([][]byte, len(idxs))
-		for k, i := range idxs {
-			group[k] = payloads[i]
-		}
-
-		// П24: замер длительности публикации группы — по итогу вызова
-		// (включая ретраи П5), до разборов err: неудачная публикация тоже
-		// время клиента заняла — она в гистограмме, а не «исчезла молча».
-		start := time.Now()
-		sts, err := s.producer.PublishBatch(ctx, src, group)
-		if s.lat != nil {
-			s.lat.Observe(time.Since(start).Seconds())
-		}
-		if err != nil {
-			// Batch-ошибка (инфраструктура): не опубликовано ничего —
-			// вся группа идёт в err (П8), затем err наверх: граница
-			// маппит в Internal.
-			if s.metrics != nil {
-				for range group {
-					s.metrics.IncErr()
-				}
+	// П24: замер длительности публикации батча — по итогу единственного
+	// вызова (включая ретраи П5), до разборов err: неудачная публикация
+	// тоже время клиента заняла — она в гистограмме, а не «исчезла молча».
+	// Схлопывание publish-вызовов в один изменило смысл гистограммы: теперь
+	// наблюдение — на батч, а не на группу.
+	start := time.Now()
+	sts, err := s.producer.PublishGroups(ctx, groups)
+	if s.lat != nil {
+		s.lat.Observe(time.Since(start).Seconds())
+	}
+	if err != nil {
+		// Ошибка до публикации (fail-closed, лимиты, контекст): не
+		// опубликовано ничего — весь батч идёт в err (П8), затем err
+		// наверх: граница маппит в Internal.
+		if s.metrics != nil {
+			for range events {
+				s.metrics.IncErr()
 			}
-			return nil, err
 		}
-		for k, st := range sts {
-			i := idxs[k]
-			out[i] = produce.BatchStatus{Index: i, Err: st.Err}
-			// П8: инкремент — один раз на событие по итогу публикации
-			// (после ретрай-политики П5), не на каждой попытке.
-			if s.metrics != nil {
-				if st.Err != nil {
-					s.metrics.IncErr()
-				} else {
-					s.metrics.IncOK()
-				}
+		return nil, err
+	}
+
+	// Инвариант контракта PublishGroups: len(sts) == len(events) и порядок
+	// совпадает с порядком входа (разворот групп уже сделан в продюсере).
+	out := make([]produce.BatchStatus, len(events))
+	for i, st := range sts {
+		out[i] = produce.BatchStatus{Index: i, Err: st.Err}
+		// П8: инкремент — один раз на событие по итогу публикации
+		// (после ретрай-политики П5), не на каждой попытке.
+		if s.metrics != nil {
+			if st.Err != nil {
+				s.metrics.IncErr()
+			} else {
+				s.metrics.IncOK()
 			}
 		}
 	}
@@ -163,7 +165,9 @@ func (s *Service) publishGrouped(ctx context.Context, events []*eventpipev1.Even
 }
 
 // eventsJSON — единственное место перевода proto.Event → проводной JSON,
-// который ждёт eventpipev1.ValidateJSON: id, type, payload, metadata.
+// который ждёт eventpipev1.ValidateJSON: id, type, occurred_at, payload,
+// metadata. OccurredAt — сквозная метка события: без неё в БД невозможно
+// посчитать латентность end-to-end (created_at − occurred_at).
 // Невалидный payload в bytes не может быть вписан в JSON-обёртку — такое
 // событие превращается в nil и бракуется валидатором как ErrBadPayloadJSON.
 func eventsJSON(events []*eventpipev1.Event) [][]byte {
@@ -179,15 +183,20 @@ func marshalEvent(ev *eventpipev1.Event) []byte {
 		return nil // ValidateJSON(nil) → ErrBadPayloadJSON → ok=false
 	}
 	wire := struct {
-		ID       string            `json:"id"`
-		Type     string            `json:"type"`
-		Payload  json.RawMessage   `json:"payload"`
-		Metadata map[string]string `json:"metadata,omitempty"`
+		ID         string            `json:"id"`
+		Type       string            `json:"type"`
+		OccurredAt *time.Time        `json:"occurred_at,omitempty"`
+		Payload    json.RawMessage   `json:"payload"`
+		Metadata   map[string]string `json:"metadata,omitempty"`
 	}{
 		ID:       ev.GetId(),
 		Type:     ev.GetType(),
 		Payload:  json.RawMessage(ev.GetPayload()),
 		Metadata: ev.GetMetadata(),
+	}
+	if oa := ev.GetOccurredAt(); oa != nil {
+		t := oa.AsTime()
+		wire.OccurredAt = &t
 	}
 	b, err := json.Marshal(wire)
 	if err != nil {

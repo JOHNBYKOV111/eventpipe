@@ -1,0 +1,31 @@
+kafka:
+  brokers: ["localhost:29092"]
+  topic: "events"
+  partitions: 6
+  group_id: "eventpipe-consumer"
+  producer:
+    max_buffered_records: 10000
+    acks: "1"
+    idempotent: false
+    publish_timeout: "10s"
+  consumer:
+    commit_interval: "1s"
+    shutdown_timeout: "2s"
+auth: {dev_key: "epk-dev-local-change-me-0123456789abcdef"}
+postgres:
+  dsn: "postgres://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  migrate_dsn: "pgx5://postgres:postgres@localhost:55432/eventpipe?sslmode=disable"
+  max_conns: 20
+redis:
+  addr: "localhost:56379"
+  password: ""
+  db: 0
+  dedup_ttl: "5m"
+retry:
+  max_attempts: 5
+  initial_backoff: "100ms"
+  max_backoff: "2s"
+  jitter: 0.3
+dlq:
+  topic: "events.dlq"
+  max_retries: 3

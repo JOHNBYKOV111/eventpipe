@@ -8,17 +8,30 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	eventpipev1 "github.com/johnbykov1989/eventpipe/internal/eventpipev1"
 )
 
+// numSources — число виртуальных «источников» нагрузки. Тип события
+// (он же ключ партиции в продюсере П7) меняется по кругу seq%numSources:
+// 32 ключа хешируются по всем партициям, а порядок внутри одного
+// источника сохраняется — семантика П7 не ломается. 32 кратно
+// дефолтному батчу 100, распределение по батчам ровное.
+const numSources = 32
+
 // BuildPublishRequest собирает запрос публикации с уникальным id
 // в пределах прогона: id включает метку времени и порядковый номер.
+// OccurredAt — момент сборки события: по нему в БД считается
+// сквозная латентность (created_at - occurred_at) для П-метрики p99 ≤ 2 с.
 func BuildPublishRequest(unixMilli, seq int64) (*eventpipev1.PublishRequest, error) {
 	ev := &eventpipev1.Event{
-		Id:      fmt.Sprintf("evt-load-%d-%d", unixMilli, seq),
-		Type:    "loadgen.tick",
-		Payload: []byte(fmt.Sprintf(`{"seq":%d}`, seq)),
+		Id:         fmt.Sprintf("evt-load-%d-%d", unixMilli, seq),
+		Type:       fmt.Sprintf("loadgen.tick.%d", seq%numSources),
+		OccurredAt: timestamppb.New(time.Now().UTC()),
+		Payload:    []byte(fmt.Sprintf(`{"seq":%d}`, seq)),
 	}
 	if err := eventpipev1.ValidateEvent(ev); err != nil {
 		return nil, fmt.Errorf("loadgen: событие не прошло валидацию: %w", err)

@@ -13,6 +13,10 @@
 // получает остаток gracefulShutdownTimeout после дожима gRPC.
 // П24: гистограмма ep_publish_latency_seconds, единый /metrics через
 // metrics.Aggregate (обе серии скрейпер видит с первой выборки).
+// П34: pprof-сервер на :6060 для профилирования под нагрузкой.
+// В Docker bind на все интерфейсы (":6060") — проброс compose достучаться
+// может только так: Docker форвардит на сетевой интерфейс контейнера,
+// а не на его loopback.
 package main
 
 import (
@@ -22,6 +26,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+
+	// #nosec G108 — pprof для локальной диагностики dev-стенда; наружу не экспонируется.
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -109,6 +117,10 @@ func run() error {
 	// ingest наблюдает, obs экспортирует той же агрегатной рукой.
 	publishLat := metrics.NewPublishLatency()
 
+	// Замер латентности хендлера PublishBatch — один на процесс:
+	// сервер наблюдает время обработки RPC без транспорта, obs экспортирует.
+	handlerLat := metrics.NewHandlerLatency()
+
 	// Правило 9: единственный источник отмены — контекст.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -135,10 +147,11 @@ func run() error {
 	)
 
 	// П8/П24: obs-сервер на MetricsPort: /metrics — единый экспорт
-	// ep_ingested_total и ep_publish_latency_seconds (Aggregate, nil-частей
-	// нет — обе метрики обязательны), /healthz с реальным ping продюсера.
+	// ep_ingested_total, ep_publish_latency_seconds и
+	// ep_ingest_handler_latency_seconds (Aggregate, nil-частей нет —
+	// все метрики обязательны), /healthz с реальным ping продюсера.
 	// Дедлайн ping — дефолт ручки (3с).
-	obsSrv := obs.NewServer(cfg.MetricsPort, metrics.NewAggregate(counter, publishLat), health.NewMatrix(0, health.NamedCheck{Name: "kafka", Check: producer}))
+	obsSrv := obs.NewServer(cfg.MetricsPort, metrics.NewAggregate(counter, publishLat, handlerLat), health.NewMatrix(0, health.NamedCheck{Name: "kafka", Check: producer}))
 	go func() {
 		if err := obsSrv.Run(ctx); err != nil {
 			logger.Error("ingestd: obs-сервер", "err", err)
@@ -146,16 +159,29 @@ func run() error {
 	}()
 	logger.Info("ingestd: obs-сервер поднят", "port", cfg.MetricsPort)
 
+	// П34: pprof-сервер на :6060 — для разработчика и локального
+	// нагрузочного прогона. В Docker bind на все интерфейсы: проброс
+	// порта compose приходит на сетевой интерфейс контейнера, а не на
+	// его loopback — с "localhost:6060" curl с хоста получал пустоту.
+	// #nosec G114 — дебаг-сервер pprof в dev-стенде за пробросом compose;
+	// таймауты критичны для публичных HTTP-эндпоинтов, здесь — читалка профайлов.
+	go func() {
+		// #nosec G114 — см. комментарий выше: dev-стенд, без таймаутов осознанно.
+		if err := http.ListenAndServe(":6060", nil); err != nil {
+			slog.Warn("ingestd: pprof-сервер", "err", err)
+		}
+	}()
+
 	// П2: регистрация сервисов, которые раньше регистрировались только в тестах.
 	// Стандартный grpc.health.v1.Health + свой EventPipe.
 	healthServer := grpchealth.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	grpc_health_v1.RegisterHealthServer(srv, healthServer)
 
-	// П8/П24: сервис с публикацией (П6), счётчиком публикаций и замером
-	// длительности публикации.
+	// П8/П24: сервис с публикацией (П6), счётчиком публикаций, замером
+	// длительности публикации и замером латентности хендлера.
 	// Health-only New() остаётся в ingest для тестов.
-	ingest.NewWithProducer(producer).WithMetrics(counter).WithLatency(publishLat).Register(srv)
+	ingest.NewWithProducer(producer).WithMetrics(counter).WithLatency(publishLat).WithHandlerLatency(handlerLat).Register(srv)
 
 	// П3: reflection — чтобы grpcurl мог вызывать методы без -proto и
 	// -import-path: разыменование схемы идёт через сам сервер.

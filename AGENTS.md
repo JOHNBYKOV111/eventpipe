@@ -45,6 +45,50 @@
 grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 Формула глубины DLQ: HW − LW. Формулировка DLQ: «осознанное решение v1».
 
+## Инвариант конфига
+
+`TestExampleYAMLMatchesDefaults` (internal/config): `configs/config.example.yaml`
+обязан совпадать с дефолтами кода (dev_key пуст — fail-fast по П3, brokers
+`localhost:9092`, acks `all`, idempotent `true`, postgres DSN — кластерный
+адрес K8s-деплоя). Локальные значения (29092, 55432, 56379, dev-ключ) живут
+только в `configs/config.local.yaml` (не тестируется этим инвариантом).
+Правка example под локальный запуск = красный CI; локальные переопределения —
+в local-файл.
+
+## П10 — pgx: четыре жёстких правила (закрыт)
+
+- Только native API pgxpool.Pool / pgx.Tx — database/sql не вводится нигде.
+  Проверка: `grep -r "database/sql" internal/store/` — пусто.
+- Миграции — internal/store/migrations/ через golang-migrate с драйвером
+  database/pgx/v5 (иначе migrate утаскивает database/sql + lib/pq).
+- DSN в двух видах: `postgres://` → pgxpool.New; `pgx5://` → migrate
+  (конвертация в драйвер migrate, не в New).
+- Тесты — против реального Postgres стенда, изоляция схемой с run ID.
+  Тест миграций первым: идемпотентность — применяются дважды подряд
+  без ошибки.
+
+## П12 — батч-апсерт: INSERT ... ON CONFLICT (закрыт)
+
+- Решение: `INSERT ... ON CONFLICT (source, id) DO NOTHING` через unnest
+  (internal/store/repo/batch.go). CopyFrom с предочисткой отклонён —
+  потребовал бы staging-таблицу и лишний уровень сложности.
+- Дубликаты отсекаются ON CONFLICT и не роняют операцию. Семантика
+  дубликатов зафиксирована в README (Design decisions).
+- Тесты против реального Postgres: 500 → 500 строк; повтор тех же →
+  0 новых; 499 старых + 1 новый → ровно 1; параллельные апсерты
+  одинаковых батчей под -race → суммарно ровно 500.
+
+## П13 — KIP-848: конфиг franz-go (фиксация неполная — TODO)
+
+- План требовал зафиксировать результат проверки параметра
+  next-generation protocol по актуальному README franz-go — результат
+  в AGENTS.md не записан. TODO: вытащить точное имя параметра/балансера
+  из кода (cmd/consumerd, internal/consume, testkit) и дописать здесь.
+- Модель конкурентности (правила 9–10) — как в плане: одна горутина
+  на партицию в assignment, число воркеров динамическое при rebalance,
+  errgroup только WithContext, отмена через общий ctx, коммитер офсетов —
+  отдельная задача.
+
 ## П14 — e2e-конвейер (закрыт)
 
 - **Wire-формат событий — JSON-обёртка** (produce.eventsJSON):
@@ -244,7 +288,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   poison может опубликоваться в DLQ повторно (at-least-once: нормальные
   события гасит дедуп П17, потерей не является); mark-sent/персистентный
   счётчик — не v1. Глубина DLQ — метрика `ep_dlq_lag` (П24). Разбор DLQ —
-  ручной, автоматического consumer'а нет (README Design decisions п.1).
+  ручной, автоматического consumer'а нет (README, Design decisions).
 
 ## П20 — семантика коммитов: kill посреди батча (закрыт)
 
@@ -274,6 +318,46 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   инфраструктура П14 (buildBinary/startProcess/procLog/...) переиспользуется
   без дублей; процессный kill-тест в internal/consume не переносить —
   main_test-хелперы из другого каталога недоступны.
+
+## П21 — graceful shutdown (закрыт)
+
+- `kafka.consumer.shutdown_timeout` (env `SHUTDOWN_TIMEOUT`): лимит дожима
+  in-flight батчей после SIGTERM; дефолт 2s; 0 — без дожима;
+  отрицательный — ошибка конфига (валидация).
+- Порядок выключения: in-flight → коммит офсетов (`CommitOnClose`, П14)
+  → закрытие pgxpool → flush продюсера.
+- Сценарий «медленный обработчик + SIGTERM»: обработка, не уложившаяся
+  в таймаут, завершается по ctx и логируется — не висит молча.
+- Доказательства: `TestShutdown_NoGoroutineLeaks` (ноль посторонних
+  горутин после shutdown), ноль потерь/дублей, exit 0.
+
+## Части 1/2/4 — итоги (закрыто)
+
+- **П0**: каркас (go.mod, cmd/*, internal/config, Makefile, .golangci.yml,
+  Dockerfile multi-stage → scratch, CI с сервисами, toxiproxy в компоузе
+  по профилю chaos). Smoke-конфига живёт как инвариант
+  `TestExampleYAMLMatchesDefaults` (см. «Инвариант конфига»).
+- **П1–П3**: proto v1 + кодогенерация в internal/eventpipev1; валидатор
+  по фикстурам testdata (пустой id/type, payload > 64 КБ, битый JSON);
+  gRPC-сервер с интерсепторами recover + request-id; auth-интерсептор
+  Bearer (без ключа → UNAUTHENTICATED; dev-ключ fail-fast — см.
+  инвариант конфига).
+- **П4/П6/П7**: franz-go продюсер acks=all + idempotent; PublishBatch
+  до 100 с per-index статусами и реальным backpressure (переполнение
+  буфера → RESOURCE_EXHAUSTED, не hang); партиционер — StickyKeyPartitioner,
+  единая точка правды (см. П15).
+- **П8**: ep_ingested_total{status} на sync/atomic; health с реальным
+  ping до Kafka; kill-тесты — фундамент матрицы П26.
+- **П11**: таблица events, уникальный индекс (source, id), сверка схемы
+  через information_schema реальной БД.
+- **П28**: docker-compose финал — healthchecks, depends_on
+  service_healthy, стенд с нуля без ручных шагов (скрин в README).
+- **П29**: deploy/k8s/ — Deployment ingestd + consumerd, Service,
+  ConfigMap, Secret, probes, resource limits (проверь фактический состав
+  манифестов перед пушем).
+- **П30**: lint 0 issues, vet, govulncheck; quickstart ≤ 3 команд.
+- **П32**: fuzz декодирования payload (go test -fuzz), семена — poison
+  из П19 (подтверди, что fuzz-прогон закрыт фактическим прогоном).
 
 ## П25 — OTel-трейсинг (закрыт)
 
@@ -306,6 +390,23 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   → трейс с тремя спанами (produce.Publish, consume.batch, store.batch)
   найден — спаны связаны в один traceID.
 
+## П26 — health-матрица зависимостей (закрыт)
+
+- Сценарий: `TestHealthMatrix_KillDependencies`
+  (cmd/consumerd/health_matrix_test.go). consumerd и ingestd стартуют
+  реальными процессами; Kafka обоих — через toxiproxy-туннель
+  (порт 19092), Redis consumerd — через отдельный прокси.
+- Матрица: базлайн — 200/200; kill Redis — consumerd 503 degraded (redis),
+  ingestd 200 ok (не зависит от Redis); cut Kafka-туннель — оба 503
+  degraded (kafka); restore — 200 в обе стороны.
+- Запуск матрицы изолирован: только с `TEST_KAFKA_BROKERS=localhost:19092`;
+  остальные тесты пакета — без этой переменной (fallback — дев-стенд
+  localhost:9092; порт 19092 существует только внутри матричного теста).
+- В CI (джоба unit) матрица скипается — требует toxiproxy.
+- Порты метрик: ingestd — 9090 (дефолт), consumerd — `METRICS_PORT=9091`
+  (конфиг один на оба процесса, env перекрывает только его); Prometheus
+  скрейпит оба. Таблица матрицы и алерты — в README (Design decisions).
+
 ## П27 — наблюдаемость и постмортем инцидента (закрыт)
 
 - **Назначение метрик однозначно** (правило для всех алертов): лаг —
@@ -336,9 +437,64 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   означает «группа не коммитила в партицию», LOG-END-OFFSET 0 — «в
   партиции не было сообщений». Инцидент — только растущий LAG.
 
+## П33 — хаос-сценарии (закрыт)
+
+- Единая точка входа — `./scripts/chaos/chaos.sh`: сам поднимает
+  изолированный compose-профиль (`docker_chaos`: kafka, postgres, redis,
+  toxiproxy), создаёт прокси 19092 → kafka:9092, прогревает group
+  coordinator, ждёт готовности брокера через прокси.
+- Пять сценариев, все — real-only (правила 1 и 4):
+  - **П33/1** kill Kafka посреди publish (toxiproxy): produce,
+    обрыв соединения посреди публикации.
+  - **П33/2** e2e reconnect: Kafka переподключается между батчами.
+  - **П33/3** kill consumerd посреди батча: дедуп, ноль потерь.
+  - **П33/4** kill Redis: fail-open, дедуп через уникальный индекс.
+  - **П33/5** kill-тест наблюдаемости: `TestMetrics_KillBroker`
+    (internal/ingest), health деградация.
+- Успех = `>>> ВСЕ СЦЕНАРИИ П33 ПРОЙДЕНЫ` + зачистка окружения
+  (down с удалением контейнеров и сети). Лог прогона:
+  `./scripts/chaos/chaos.sh 2>&1 | tee /tmp/chaos-final.log`.
+- В CI — отдельная джоба chaos (timeout 30m), запускает скрипт после
+  юнит-джобы. Правка хаос-скрипта и сценариев = прогон скрипта локально
+  перед пушем.
+
+## П34 — soak и профиль горутин (закрыт)
+
+- Канонический soak: 12 минут,
+  `./scripts/load/loadgen.sh -duration 12m -workers 32` (эквивалент
+  `./bin/loadgen -duration 12m -rps 5000 -batch 100 -workers 32
+  -key epk-dev-123 -out ...`).
+- Профиль горутин: `scripts/load/pprof.sh before/after`
+  (/debug/pprof/goroutine до и после нагрузки), график —
+  `scripts/load/plot.py` → docs/img/goroutines.png. Критерий — delta
+  горутин стабилен (допуск ±25), утечек нет.
+- Факт прогона: RPS ~5 200, p99 ingest 6–8 мс, p99 end-to-end 1.35 с
+  (артефакт single-node 4 vCPU, не деградация кода), goroutine delta 0 —
+  PASS. Цели: RPS ≥ 5 000, p99 ingest ≤ 10 мс, p99 e2e ≤ 2 с.
+- Soak-крон: `.github/workflows/soak.yml`, ночной, не блокирует PR и
+  мерж; падение soak — не блокер, а повод разобраться.
+- Замеры — только после разогрева (правило П27); soak не входит в пуш-CI.
+
+## CI (GitHub Actions)
+
+- `.github/workflows/ci.yml` (name: CI; push/PR в main), две джобы:
+  - **unit** (timeout 15m): services kafka (apache/kafka:4.0.0, KRaft,
+    auto_create_topics off), postgres:17, redis:7-alpine с health-checks;
+    шаги — checkout, setup-go (go-version-file: go.mod),
+    golangci-lint-action@v7, `go test ./... -race -count=1
+    -skip 'TestHealthMatrix_KillDependencies|TestTraceConvergence'` с env
+    `TEST_KAFKA_BROKERS=localhost:9092`, `TEST_POSTGRES_DSN` (5432),
+    `TEST_REDIS_ADDR=localhost:6379` (CI-порты, не локальные).
+  - **chaos** (timeout 30m): `./scripts/chaos/chaos.sh`.
+- Скип-причины в unit: матрица П26 требует toxiproxy; TestTraceConvergence
+  требует Jaeger (только в локальном компоузе).
+- Локальный полный регресс перед пушем: локальный компоуз (29092/55432/56379)
+  + `TEST_*` на эти порты + `-race` + chaos.sh. В CI-портах (9092/5432/6379)
+  гонять локально бессмысленно — connection refused, проверено.
+
 ## Долги (не забыть)
 
-- README-абзац о дубликатах (П12, отложен).
+- Фиксация KIP-848 в П13 (см. TODO там же).
 - Дубли тестовых хелперов `kafkaBrokers`/`pollOne`/`isTransientFetchErr`
   (consume_test ↔ produce/dlq_writer_test.go) — вычистить в testkit
   (там уже есть CreateTopic).

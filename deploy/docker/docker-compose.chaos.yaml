@@ -33,8 +33,8 @@ services:
       test: ["CMD-SHELL", "timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092' || exit 1"]
       interval: 10s
       timeout: 30s
-      retries: 10
-      start_period: 30s
+      retries: 20          # было 10
+      start_period: 120s   # было 30s
     networks: [chaos]
 
   toxiproxy:
@@ -61,9 +61,28 @@ services:
       - "15432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d eventpipe"]
-      interval: 2s
-      timeout: 2s
-      retries: 15
+      interval: 5s
+      timeout: 3s
+      retries: 20          # было 15
+      start_period: 120s   # добавлено: Postgres на WSL стартует 1–2 минуты
+    networks: [chaos]
+
+  # Redis для дедупа: тесты дедупа и сценарий П33/4 ждут его на 16379.
+  # До этого жил ручным контейнером и молча пропадал — из-за чего тесты
+  # тихо деградировали в fail-open (баг «дедупа» 2026-12-09 был именно этим).
+  # Не забирать через TEST_REDIS_ADDR=redis:6379 изнутри сети: тест-кит
+  # поднимает свой RedisProxy с upstream на localhost:16379 с хоста.
+  redis:
+    image: redis:7
+    container_name: eventpipe-redis-chaos
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     networks: [chaos]
 
 networks:

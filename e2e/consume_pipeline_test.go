@@ -5,7 +5,7 @@
 // KIP-848) → repo.UpsertEvents в изолированную схему Postgres (П10–12).
 // 10 событий доезжают до БД (DoD П14) и совпадают 1:1.
 //
-// Дедлайн polling — 30s, а не узкие 2s (флейк под полной нагрузкой
+// Дедлайн polling — 60s, а не узкие 2s (флейк под полной нагрузкой
 // ./... -race: server-side rebalance KIP-848 в разогретом Kafka с десятками
 // групп от параллельных прогонов не успевает за 2s — класс флейка П15 с
 // метаданными). Фактическое время доставки логируется: DoD «события
@@ -43,7 +43,7 @@ const (
 	// pipelineDeadline — дедлайн polling доставки «PublishBatch → БД».
 	// Запас под rebalance и нагрузку параллельного прогона; фактическое
 	// время логируется ниже (t.Logf), DoD — доезд событий.
-	pipelineDeadline = 30 * time.Second
+	pipelineDeadline = 60 * time.Second
 	pollStep         = 50 * time.Millisecond
 	batchSize        = 10
 )
@@ -143,7 +143,7 @@ func TestConsumePipeline_E2E(t *testing.T) {
 		require.True(t, st.Ok, "статус %d: %s", i, st.Error)
 	}
 
-	// Polling в БД с дедлайном 30s (запас под rebalance; фактическое
+	// Polling в БД с дедлайном 60s (запас под rebalance; фактическое
 	// время — в логе). Ошибка запроса не должна ронять polling раньше
 	// дедлайна: «таблицы ещё нет» — это состояние гонки с миграцией,
 	// а не провал конвейера.

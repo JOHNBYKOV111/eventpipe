@@ -345,3 +345,128 @@ func (h *StoreBatchSize) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "ep_store_batch_size_sum %d\n", h.sum.Load())
 	_, _ = fmt.Fprintf(w, "ep_store_batch_size_count %d\n", h.count.Load())
 }
+
+// handlerBuckets — фиксированные бакеты ep_ingest_handler_latency_seconds
+// (секунды). Диапазон подобран под цель «p99 ingest ≤ 10 мс»: первый
+// бакет 0.001 — целевой диапазон, дальше до секунды — деградация.
+// Расширение бакетов = смена структуры данных в скрейпере — менять
+// осознанно.
+var handlerBuckets = []float64{0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1}
+
+// HandlerLatency — ep_ingest_handler_latency_seconds: histogram времени
+// обработки PublishBatch внутри gRPC-хендлера ingestd — от входа в метод
+// до возврата, без транспорта и очереди воркеров клиента. Наблюдение —
+// один раз на RPC-вызов, по итогу (включая все внутренние этапы:
+// валидацию, маппинг, публикацию в продюсер). Клиентскую задержку RPC
+// эта метрика НЕ измеряет — для неё есть p99 loadgen.
+//
+// Гистограмма hand-rolled, как PublishLatency (правило real-only):
+// counts по бакетам cumulative, сумма в микросекундах, счёт наблюдений.
+// Атомики — без мьютекса (правило 9).
+type HandlerLatency struct {
+	counts []atomic.Int64 // по handlerBuckets, cumulative
+	sum    atomic.Int64   // сумма наблюдений в микросекундах
+	count  atomic.Int64
+}
+
+// NewHandlerLatency — гистограмма с нулями во всех бакетах.
+func NewHandlerLatency() *HandlerLatency {
+	return &HandlerLatency{counts: make([]atomic.Int64, len(handlerBuckets))}
+}
+
+// Observe — одно наблюдение длительности в секундах. Отрицательное
+// значение игнорируется (fail-closed на входе, как в PublishLatency).
+func (h *HandlerLatency) Observe(seconds float64) {
+	if seconds < 0 {
+		return
+	}
+	h.count.Add(1)
+	h.sum.Add(int64(seconds * 1e6))
+	for i, ub := range handlerBuckets {
+		if seconds <= ub {
+			h.counts[i].Add(1)
+		}
+	}
+}
+
+// Snapshot — (бакеты cumulative, сумма секунд, число наблюдений).
+func (h *HandlerLatency) Snapshot() (counts []int64, sumSeconds float64, count int64) {
+	counts = make([]int64, len(h.counts))
+	for i := range h.counts {
+		counts[i] = h.counts[i].Load()
+	}
+	return counts, float64(h.sum.Load()) / 1e6, h.count.Load()
+}
+
+// WritePrometheus — экспорт в формате гистограммы exposition.
+func (h *HandlerLatency) WritePrometheus(w io.Writer) {
+	_, _ = fmt.Fprint(w, "# HELP ep_ingest_handler_latency_seconds Время обработки PublishBatch внутри gRPC-хендлера ingestd (без транспорта).\n")
+	_, _ = fmt.Fprint(w, "# TYPE ep_ingest_handler_latency_seconds histogram\n")
+	for i, ub := range handlerBuckets {
+		_, _ = fmt.Fprintf(w, "ep_ingest_handler_latency_seconds_bucket{le=%q} %d\n", strconv.FormatFloat(ub, 'g', -1, 64), h.counts[i].Load())
+	}
+	_, _ = fmt.Fprintf(w, "ep_ingest_handler_latency_seconds_bucket{le=\"+Inf\"} %d\n", h.count.Load())
+	_, _ = fmt.Fprintf(w, "ep_ingest_handler_latency_seconds_sum %g\n", float64(h.sum.Load())/1e6)
+	_, _ = fmt.Fprintf(w, "ep_ingest_handler_latency_seconds_count %d\n", h.count.Load())
+}
+
+// e2eBuckets — фиксированные бакеты ep_e2e_seconds (секунды). Цель ТЗ —
+// сквозная p99 ≤ 2 с, поэтому бакет 2 внутри шкалы; первые значения
+// покрывают локальный стенд, дальние — деградации. Расширение бакетов =
+// смена структуры данных в скрейпере — менять осознанно.
+var e2eBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30}
+
+// E2ELatency — ep_e2e_seconds (П24): histogram сквозной латентности
+// от публикации в ingestd до записи в хранилище. Наблюдение — один раз
+// на событие, в consumerd после успешного апсерта (store). Источник
+// времени — поле события с моментом публикации: тип Timestamp, разница
+// корректна при одном хосте (compose), в k8s — сверять часы.
+// Гистограмма hand-rolled, как HandlerLatency (правило real-only):
+// counts по бакетам cumulative, сумма в микросекундах, счёт наблюдений.
+// Атомики — без мьютекса (правило 9).
+type E2ELatency struct {
+	counts []atomic.Int64 // по e2eBuckets, cumulative
+	sum    atomic.Int64   // сумма наблюдений в микросекундах
+	count  atomic.Int64
+}
+
+// NewE2ELatency — гистограмма с нулями во всех бакетах.
+func NewE2ELatency() *E2ELatency {
+	return &E2ELatency{counts: make([]atomic.Int64, len(e2eBuckets))}
+}
+
+// Observe — одно наблюдение длительности в секундах. Отрицательное
+// значение игнорируется (fail-closed на входе, как в PublishLatency).
+func (h *E2ELatency) Observe(seconds float64) {
+	if seconds < 0 {
+		return
+	}
+	h.count.Add(1)
+	h.sum.Add(int64(seconds * 1e6))
+	for i, ub := range e2eBuckets {
+		if seconds <= ub {
+			h.counts[i].Add(1)
+		}
+	}
+}
+
+// Snapshot — (бакеты cumulative, сумма секунд, число наблюдений).
+func (h *E2ELatency) Snapshot() (counts []int64, sumSeconds float64, count int64) {
+	counts = make([]int64, len(h.counts))
+	for i := range h.counts {
+		counts[i] = h.counts[i].Load()
+	}
+	return counts, float64(h.sum.Load()) / 1e6, h.count.Load()
+}
+
+// WritePrometheus — экспорт в формате гистограммы exposition.
+func (h *E2ELatency) WritePrometheus(w io.Writer) {
+	_, _ = fmt.Fprint(w, "# HELP ep_e2e_seconds Сквозная латентность: от публикации в ingestd до записи в хранилище.\n")
+	_, _ = fmt.Fprint(w, "# TYPE ep_e2e_seconds histogram\n")
+	for i, ub := range e2eBuckets {
+		_, _ = fmt.Fprintf(w, "ep_e2e_seconds_bucket{le=%q} %d\n", strconv.FormatFloat(ub, 'g', -1, 64), h.counts[i].Load())
+	}
+	_, _ = fmt.Fprintf(w, "ep_e2e_seconds_bucket{le=\"+Inf\"} %d\n", h.count.Load())
+	_, _ = fmt.Fprintf(w, "ep_e2e_seconds_sum %g\n", float64(h.sum.Load())/1e6)
+	_, _ = fmt.Fprintf(w, "ep_e2e_seconds_count %d\n", h.count.Load())
+}

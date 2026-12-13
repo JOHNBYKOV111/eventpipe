@@ -6,17 +6,23 @@
 // индекс (source,id), а деградация видна в метриках. Формулировка:
 // «Redis — ускоритель, Postgres — истина».
 //
-// Риск, который фильтр закрывает компенсацией: acquired-ключ ставится
-// ДО записи в БД. Если запись батча упала, а ключ остался жив, повторная
-// доставка увидела бы duplicate и событие потерялось бы. Поэтому при
-// ошибке next-хендлера фильтр DEL'ит все ключи, acquired в этом батче:
-// повторная доставка снова пройдёт через дедуп, и событие доедет.
+// Риск, который фильтр закрывает компенсацией: acquired-ключи ставятся
+// ДО записи в БД. Если запись батча упала, а ключи остались живы,
+// повторная доставка увидела бы duplicate и события потерялись бы.
+// Поэтому при ошибке next-хендлера фильтр DEL'ит все ключи, acquired
+// в этом батче: повторная доставка снова пройдёт через дедуп, и события
+// доедут.
+//
+// Дедуп батчевый (AcquireBatch через Redis Pipeline): один roundtrip
+// на батч вместо N одиночных SetNX. Гранулярность fail-open меняется
+// с события на батч: недоступный Redis переводит в БД без дедупа весь
+// батч сразу — семантика «Redis — ускоритель» не меняется, скорость
+// при живом Redis растёт кратно.
 package consume
 
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/johnbykov1989/eventpipe/internal/dedup"
 )
@@ -38,9 +44,9 @@ type dedupFilter struct {
 }
 
 // NewDedupFilter — обёртка Handler с дедупликацией: acquired-события
-// передаются next, duplicate-события отбрасываются до хранилища,
-// ошибки Redis переводят событие в fail-open. next вызывается только
-// с непустым батчем.
+// передаются next одной пачкой, duplicate-события отбрасываются до
+// хранилища, ошибки Redis переводят батч в fail-open. next вызывается
+// только с непустым батчем.
 func NewDedupFilter(d *dedup.Dedup, m DedupMetrics, next Handler) Handler {
 	f := &dedupFilter{dedup: d, next: next, m: m}
 	return f.handle
@@ -54,27 +60,34 @@ func dedupKey(c Consumed) string {
 	return c.Source + "/" + c.Event.Id
 }
 
-// handle — обработка батча. Ошибки Redis (dial, timeout) и дубликаты
-// обрабатываются поэлементно: один битый элемент не роняет батч.
+// handle — обработка батча. Дедуп одного батча — один roundtrip в Redis.
+// Дубликаты отбрасываются поэлементно, ошибки Redis роняют весь батч в
+// fail-open: один roundtrip не даёт поэлементной гранулярности ошибок,
+// а семантика «Redis — ускоритель» от этого не меняется.
 func (f *dedupFilter) handle(ctx context.Context, events []Consumed) error {
+	if len(events) == 0 {
+		return nil
+	}
+	keys := make([]string, len(events))
+	for i, ev := range events {
+		keys[i] = dedupKey(ev)
+	}
+
+	results, err := f.dedup.AcquireBatch(ctx, keys)
+	if err != nil {
+		// fail-open: Redis недоступен — не блокируем поток. Весь батч
+		// уходит в БД; дубли ловит уникальный индекс (source,id).
+		// acquiredKeys пуст: компенсация не нужна — ключи не ставились.
+		if f.m != nil {
+			f.m.IncFailOpen()
+		}
+		return f.next(ctx, events)
+	}
+
 	out := make([]Consumed, 0, len(events))
 	acquiredKeys := make([]string, 0, len(events))
-
-	for _, ev := range events {
-		key := dedupKey(ev)
-
-		acquired, err := f.dedup.Acquire(ctx, key)
-		if err != nil {
-			// fail-open: Redis недоступен — не блокируем поток. Событие
-			// уходит в БД; дубли ловит уникальный индекс (source,id).
-			// acquiredKeys не пополняем: компенсация не нужна — ключ не ставился.
-			out = append(out, ev)
-			if f.m != nil {
-				f.m.IncFailOpen()
-			}
-			continue
-		}
-		if !acquired {
+	for i, ev := range events {
+		if !results[i] {
 			// duplicate: событие уже в обработке/обработано в окне TTL —
 			// до хранилища не доходит. Если оно потерялось после истечения
 			// TTL — его поднимет upsert при повторной доставке.
@@ -83,7 +96,7 @@ func (f *dedupFilter) handle(ctx context.Context, events []Consumed) error {
 			}
 			continue
 		}
-		acquiredKeys = append(acquiredKeys, key)
+		acquiredKeys = append(acquiredKeys, keys[i])
 		out = append(out, ev)
 		if f.m != nil {
 			f.m.IncAcquired()
@@ -101,15 +114,9 @@ func (f *dedupFilter) handle(ctx context.Context, events []Consumed) error {
 		// DEL идёт вне отменённого контекста: причина падения next может
 		// быть именно в отмене ctx, а ключи должны умереть в любом случае.
 		dctx := context.WithoutCancel(ctx)
-		delErrs := make([]error, 0, len(acquiredKeys))
-		for _, key := range acquiredKeys {
-			if err := f.dedup.Release(dctx, key); err != nil {
-				delErrs = append(delErrs, fmt.Errorf("dedup: компенсация DEL %s: %w", key, err))
-			}
-		}
-		if len(delErrs) > 0 {
-			// Две ошибки честно: и причина падения, и след (ключ-зомби до TTL).
-			return errors.Join(err, errors.Join(delErrs...))
+		if delErr := f.dedup.ReleaseBatch(dctx, acquiredKeys); delErr != nil {
+			// Две ошибки честно: и причина падения, и след (ключи-зомби до TTL).
+			return errors.Join(err, delErr)
 		}
 		return err
 	}

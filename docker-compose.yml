@@ -18,6 +18,9 @@ services:
       # выключено: events с одной партицией вместо шести ломало бы
       # раскладку воркеров, а DLQ создавался бы с дефолтами брокера.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Диагностика стопоров: включаем GC-лог JVM брокера. Файл в /tmp
+      # внутри контейнера, наружу не пробрасывается — читать через docker exec.
+      KAFKA_JVM_PERFORMANCE_OPTS: -Xlog:gc*:file=/tmp/gc.log:time
     healthcheck:
       test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
       interval: 5s
@@ -91,10 +94,14 @@ services:
     ports:
       - "50051:50051"
       - "9090:9090"
+      - "6060:6060"   # pprof для съёмки горутин
+    volumes:
+      - ./configs/config.local.yaml:/etc/eventpipe/config.yaml:ro
+    command: ["-config", "/etc/eventpipe/config.yaml"]
     environment:
       EVENTPIPE_AUTH_DEV_KEY: epk-dev-123
       EVENTPIPE_KAFKA_BROKERS: kafka:9092
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      # OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318  # выключено: эксперимент со стопорами
     depends_on:
       kafka:
         condition: service_healthy
@@ -102,12 +109,17 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # П34: масштабирование consumerd (docker compose up -d --scale consumerd=4).
+  # container_name убран — Docker требует уникальных имён, с фиксированным
+  # именем сервис не масштабируется. Порты 9091:9090 убраны: при нескольких
+  # инстансах статический маппинг конфликтует («port is already allocated»).
+  # Внутри сети каждый инстанс доступен как consumerd:9090 (круглый робин
+  # по DNS); healthz и метрики — docker exec <container> /consumerd ... или
+  # через сеть compose. Скрейп Prometheus (П27) нужно перевести на
+  # dns_sd или поднять до N таргетов при фиксированном скейле.
   consumerd:
     build: .
-    container_name: eventpipe-consumerd
     entrypoint: ["/consumerd"]
-    ports:
-      - "9091:9090"
     environment:
       EVENTPIPE_KAFKA_BROKERS: kafka:9092
       EVENTPIPE_KAFKA_TOPIC: events
@@ -115,7 +127,7 @@ services:
       EVENTPIPE_POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/eventpipe?sslmode=disable
       EVENTPIPE_POSTGRES_MIGRATE_DSN: pgx5://postgres:postgres@postgres:5432/eventpipe?sslmode=disable
       EVENTPIPE_REDIS_ADDR: redis:6379
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      # OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318  # выключено: эксперимент со стопорами
     depends_on:
       kafka:
         condition: service_healthy

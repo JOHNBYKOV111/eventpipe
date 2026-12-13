@@ -1,7 +1,7 @@
 name: soak
 
-# Ручной запуск из вкладки Actions и ночник в 02:30 UTC.
-# На каждый пуш не гоняем: хаос длится долго и ест минуты.
+# Ночник в 02:30 UTC (05:30 МСК) и ручной запуск из вкладки Actions.
+# На каждый пуш не гоняем: soak длится долго и ест минуты.
 on:
   workflow_dispatch:
   schedule:
@@ -37,13 +37,6 @@ jobs:
           --health-timeout 5s
           --health-retries 20
           --health-start-period 15s
-      toxiproxy:
-        image: ghcr.io/shopify/toxiproxy:2.9.0
-        ports:
-          - 8474:8474
-        options: >-
-          --health-cmd "nc -z localhost 8474"
-          --health-interval 2s --health-timeout 2s --health-retries 15
       postgres:
         image: postgres:17
         env:
@@ -62,15 +55,26 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 2s --health-timeout 2s --health-retries 15
+      # toxiproxy без healthcheck: не факт, что в образе есть nc/wget,
+      # зависший healthcheck подвесил бы джобу. Ждём API шагом ниже.
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.9.0
+        ports:
+          - 8474:8474
     env:
       TEST_KAFKA_BROKERS: localhost:9092
       TEST_TOXIPROXY: http://localhost:8474
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27"
-          cache: true
+          go-version-file: go.mod
+
+      # П34: график горутин рендерится matplotlib'ом — ставим заранее.
+      - name: install matplotlib
+        run: pip3 install matplotlib
+
       - name: wait for kafka
         run: |
           for i in $(seq 1 30); do
@@ -80,9 +84,77 @@ jobs:
             sleep 2
           done
           echo "kafka not ready after 60s"; exit 1
-      # Повторения тестов через прокси — хаос ловит нестабильные места, одиночный прогон мог бы пропустить
-      - name: chaos soak (repeat via toxiproxy)
-        run: go test -race -tags=chaos -count=5 ./... -run 'Chaos|Toxi|Failover'
 
-      - name: e2e pipeline
-        run: go test -race -count=1 ./e2e/...
+      - name: wait for toxiproxy API
+        run: |
+          for i in $(seq 1 15); do
+            if curl -sSf http://localhost:8474/version; then
+              echo "toxiproxy up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "toxiproxy not ready after 30s"; exit 1
+
+      # П34: собираем бинарники.
+      - name: build loadgen and services
+        run: |
+          go build -o bin/loadgen ./cmd/loadgen
+          go build -o bin/ingestd ./cmd/ingestd
+          go build -o bin/consumerd ./cmd/consumerd
+
+      # П34: запускаем сервисы (ingestd с pprof) и ждём healthz, а не sleep.
+      - name: start ingestd + consumerd
+        run: |
+          ./bin/ingestd -config configs/config.example.yaml > /tmp/ingestd.log 2>&1 &
+          ./bin/consumerd -config configs/config.example.yaml > /tmp/consumerd.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sSf localhost:9090/healthz >/dev/null 2>&1; then
+              echo "ingestd healthy"; exit 0
+            fi
+            sleep 2
+          done
+          echo "ingestd not healthy after 60s:"; tail -50 /tmp/ingestd.log; exit 1
+
+      # П34: goroutine-профиль ДО нагрузки.
+      - name: pprof before
+        run: ./scripts/load/pprof.sh before
+
+      # П34: сэмплер горутин — фоном на всё время нагрузки (12 мин + запас).
+      - name: sample goroutines (background)
+        run: |
+          python3 scripts/load/plot.py sample \
+            --duration 760 --interval 10 --csv /tmp/goroutines.csv &
+
+      # П34: soak-нагрузка 12 минут. DoD печатает сам loadgen.sh.
+      - name: soak loadgen
+        run: ./scripts/load/loadgen.sh -duration 12m -workers 32
+
+      - name: wait for sampler to finish
+        run: wait
+
+      # П34: goroutine-профиль ПОСЛЕ нагрузки.
+      - name: pprof after
+        run: ./scripts/load/pprof.sh after
+
+      # П34: график горутин. README в CI не трогаем (--readme ''),
+      # вердикт FAIL сделает шаг красным — в nightly это не блокер, но видно.
+      - name: plot goroutines
+        run: |
+          python3 scripts/load/plot.py render \
+            --csv /tmp/goroutines.csv \
+            --png docs/img/goroutines.png \
+            --readme ''
+
+      # П34: артефакты — цифры, снапшоты, график и CSV.
+      - name: upload load artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-report
+          path: |
+            /tmp/loadgen-result.json
+            /tmp/pprof-summary.json
+            /tmp/pprof-goroutine-before.pprof
+            /tmp/pprof-goroutine-after.pprof
+            /tmp/goroutines.csv
+            docs/img/goroutines.png

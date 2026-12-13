@@ -9,8 +9,10 @@ metrics_port: 9090
 # dev_key обязателен: пустой или без префикса "epk-" — ingestd не стартует
 # (fail-fast в NewAuthenticator в cmd/ingestd/main.go).
 # Значение задаётся через config.yaml в реальном окружении или через env:
-# EVENTPIPE_AUTH_DEV_KEY. Пример ключа для локального запуска:
+# EVENTPIPE_AUTH_DEV_KEY. Пример для локального запуска:
 #   EVENTPIPE_AUTH_DEV_KEY=epk-dev-local-change-me-0123456789abcdef
+# Локальные значения — в configs/config.local.yaml (этот файл держит
+# значения, совпадающие с дефолтами кода — см. TestExampleYAMLMatchesDefaults).
 auth: {dev_key: ""}
 
 # --- Kafka ---
@@ -23,7 +25,11 @@ kafka:
   # Настройки продюсера
   producer:
     max_buffered_records: 10000
+    # acks=all — подтверждение от всех ISR (П5): ноль потерь при падении
+    # брокера. Локальные эксперименты с acks=1 — только в config.local.yaml.
     acks: "all"
+    # Idempotent-продюсер: защита от дублей на ретраях публикации
+    # (П5). Несовместим с acks=1 (kgo паникует).
     idempotent: true
     # Дедлайн одной попытки доставки, включает ожидание acks=all (П5).
     publish_timeout: "10s"
@@ -55,7 +61,8 @@ kafka:
 
 # --- PostgreSQL ---
 postgres:
-  # DSN для pgxpool
+  # DSN для pgxpool (кластерный адрес, как в Kubernetes-деплое;
+  # локальный прогон — переопределяется в config.local.yaml)
   dsn: "postgres://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable"
   # DSN для миграций (golang-migrate)
   migrate_dsn: "pgx5://postgres:postgres@eventpipe-postgres.eventpipe.svc.cluster.local:5432/eventpipe?sslmode=disable"

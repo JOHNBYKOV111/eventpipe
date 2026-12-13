@@ -126,15 +126,27 @@ func NewProducer(cfg config.Kafka) (*Producer, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ClientID("eventpipe-producer"),
+		// Acks из конфига: acksFromConfig уже провалидировал значение, а
+		// несовместимость с идемпотентностью отсечена выше. Раньше здесь
+		// стоял жёсткий LeaderAck() («для теста П34»): проверка конфига
+		// проходила, но в клиент уходило ослабленное значение, и
+		// идемпотентный клиент падал с «idempotency requires acks=all»
+		// на ЛЮБОЙ конфиг — фикс: значение из конфига доходит до kgo.
 		kgo.RequiredAcks(acks),
 		kgo.RecordDeliveryTimeout(produceRequestTimeout),
 		kgo.MaxBufferedRecords(cfg.Producer.MaxBufferedRecords),
+		// A/B-тест П34 (2026-12-12): linger 10 мс проверен на 2×(прогрев+3 прогона).
+		// Серверная гистограмма ep_publish_latency_seconds: средняя 22.8 мс с linger
+		// против 7.8 мс без; доля батчей ≤5 мс 73.8% против 87.7%. Цена подтверждена,
+		// польза при батчевости PublishGroups не видна — опция удалена.
 		// Партиционер по ключу (source): same key → same partition,
 		// murmur2-совместимый (как дефолтный Java-партиционер Kafka;
 		// hasher nil = «partitions exactly how Kafka does»). Порядок
 		// событий внутри source сохраняется; дефолтный sticky-партиционер
 		// franz-go ключ игнорирует, и записи уходят в одну партицию.
-		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
+		// Используем KafkaPartitioner() из partitioner.go — FNV-1a по source,
+		// чтобы распределять события по всем партициям (не sticky в одну).
+		kgo.RecordPartitioner(KafkaPartitioner()),
 		// Fail-closed в «чёрной дыре» сети: без этой опции отправленная
 		// идемпотентная запись, чей ответ был проглочен сетью (toxiproxy
 		// timeout, тихий обрыв), не разрешается ни по ctx, ни по

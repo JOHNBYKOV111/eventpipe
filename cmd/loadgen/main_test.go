@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,8 +30,12 @@ func TestBuildPublishRequest(t *testing.T) {
 	if ev.GetId() != wantID {
 		t.Fatalf("id: получено %q, ожидается %q", ev.GetId(), wantID)
 	}
-	if ev.GetType() != "loadgen.tick" {
-		t.Fatalf("type: получено %q, ожидается %q", ev.GetType(), "loadgen.tick")
+	if !strings.HasPrefix(ev.GetType(), "loadgen.tick.") {
+		t.Fatalf("type: получено %q, ожидается префикс loadgen.tick.", ev.GetType())
+	}
+	src, err := strconv.Atoi(strings.TrimPrefix(ev.GetType(), "loadgen.tick."))
+	if err != nil || src < 0 || src >= 32 {
+		t.Fatalf("type: индекс источника %q вне диапазона 0..31", ev.GetType())
 	}
 	wantPayload := fmt.Sprintf(`{"seq":%d}`, 42)
 	if string(ev.GetPayload()) != wantPayload {

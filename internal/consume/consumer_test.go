@@ -161,6 +161,24 @@ func waitUntil(t *testing.T, cond func() bool, msg string) {
 	require.True(t, cond(), msg)
 }
 
+// waitUntilFor — waitUntil с явно заданным окном. Исключение из правила
+// «дедлайн один» оправдано для TestConsume_RedeliveryBeforeCommit: в
+// параллельном прогоне пакета этот тест делит брокера с хаос-тестами,
+// и фазовый ретрай Redis-клиента там съедает окно фетча — дефолтных
+// deliveryDeadline (30s) не хватает, ределивери-тест краснел не на
+// логике, а на очереди. Окно задаётся явно на месте, локально.
+func waitUntilFor(t *testing.T, dur time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	late := time.Now().Add(dur)
+	for time.Now().Before(late) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.True(t, cond(), msg)
+}
+
 func uniqueName(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
@@ -193,14 +211,14 @@ func TestConsume_RedeliveryBeforeCommit(t *testing.T) {
 
 	var first, second collector
 	r1 := runConsumer(t, bs, topic, group, &first, nil)
-	waitUntil(t, func() bool { return len(first.got()) == len(ids) },
+	waitUntilFor(t, 2*time.Minute, func() bool { return len(first.got()) == len(ids) },
 		"первый запуск: не все события дошли")
 	r1.stop(t) // без коммита: CommitInterval=0, CommitOnClose=false
 
 	r2 := runConsumer(t, bs, topic, group, &second, nil)
-	waitUntil(t, func() bool { return r2.c.AssignedPartitions() > 0 },
+	waitUntilFor(t, 2*time.Minute, func() bool { return r2.c.AssignedPartitions() > 0 },
 		"потребитель не получил партиции")
-	waitUntil(t, func() bool { return len(second.got()) == len(ids) },
+	waitUntilFor(t, 2*time.Minute, func() bool { return len(second.got()) == len(ids) },
 		"после рестарта до коммита события не дошли повторно")
 	require.ElementsMatch(t, ids, second.got())
 }
