@@ -14,7 +14,7 @@ Ingest-пайплайн событий: gRPC-ingest → Kafka → consumerd → 
 
 1. **ingestd** — gRPC-сервер (`Publish` / `PublishBatch`), валидация, Bearer-аутентификация, публикация в Kafka (`acks=all`, идемпотентный продюсер).
 2. **Kafka** — топик `events` (6 партиций) + топик DLQ `events.dlq` (6 партиций).
-3. **consumerd** — консюмер-группа на протоколе KIP-848 (next-generation rebalance во franz-go), батчевая запись в Postgres, дедупликация через Redis SET NX EX, путь ядовитых записей в DLQ.
+3. **consumerd** — консюмер-группа на классическом протоколе групп (KIP-848 — клиентская опция franz-go, не включена в v1), батчевая запись в Postgres, дедупликация через Redis SET NX EX, путь ядовитых записей в DLQ.
 4. **Postgres** — истина конвейера: таблица `events` с уникальным индексом `(source, id)`.
 5. **Redis** — soft dependency: ускоритель дедупа, при отказе конвейер работает в деградации.
 
@@ -29,11 +29,11 @@ Ingest-пайплайн событий: gRPC-ingest → Kafka → consumerd → 
 - **Redis-дедуп (П16/П17)** — SET NX EX по ключу `"<source>/<id>"`; отказ Redis не блокирует поток (fail-open): событие идёт дальше, дубли ловит индекс.
 - **Уникальный индекс `(source, id)` в Postgres (П11/П12)** — последняя линия защиты, hard dependency.
 
-Три уровня защиты против потерь и дублей: rebalance (KIP-848) → kill-семантика коммитов (П20: батч не коммитится, пока не разрешены все его записи) → дедуп. Ключевой тест идемпотентности: SIGKILL consumerd между записью в БД и коммитом офсетов → рестарт → повторная доставка → в БД ровно N строк, ноль потерь и дублей.
+Три уровня защиты против потерь и дублей: rebalance → kill-семантика коммитов (П20: батч не коммитится, пока не разрешены все его записи) → дедуп. Ключевой тест идемпотентности: SIGKILL consumerd между записью в БД и коммитом офсетов → рестарт → повторная доставка → в БД ровно N строк, ноль потерь и дублей.
 
 ## Стек
 
-Go · franz-go (Kafka, KIP-848) · PostgreSQL 17 (pgx v5, native API) · Redis 7 (go-redis v9) · gRPC · OpenTelemetry + Jaeger · Prometheus + Grafana · toxiproxy · Docker Compose · Go 1.27.
+Go · franz-go (Kafka) · PostgreSQL 17 (pgx v5, native API) · Redis 7 (go-redis v9) · gRPC · OpenTelemetry + Jaeger · Prometheus + Grafana · toxiproxy · Docker Compose · Go 1.27.
 
 ## Quickstart (3 команды)
 
@@ -86,7 +86,7 @@ make up      # docker compose --profile chaos up -d
 | `scripts/chaos/kill_redis.sh` | точечный kill Redis |
 | `scripts/load/loadgen.sh` | soak-прогон (П34) |
 | `scripts/load/pprof.sh before/after` | goroutine-профиль до/после нагрузки |
-| `scripts/load/plot.py` | график горутин → docs/img/goroutines.png |
+| `scripts/load/plot.py` | график горутин → docs/img/goroutines_soak.png |
 
 ## Конфигурация
 
@@ -142,7 +142,7 @@ docker compose up -d
 ./scripts/load/pprof.sh before
 
 # 3. Запустить soak (12 минут)
-./scripts/load/loadgen.sh -duration 12m -workers 32
+./scripts/load/loadgen.sh -duration 12m -workers 8
 
 # 4. Снять goroutine-профиль ПОСЛЕ нагрузки
 ./scripts/load/pprof.sh after
@@ -155,7 +155,7 @@ docker compose up -d
 
 | Метрика | Цель | Факт | Статус |
 |---|---|---|---|
-| RPS | ≥ 5 000 | 5 200 (publish 374 000 за 12m) | ✅ |
+| RPS | ≥ 5 000 | 5 200 (publish 3 744 000 за 12m) | ✅ |
 | p99 ingest latency | ≤ 10 мс | 5.01 мс | ✅ |
 | p99 end-to-end latency | ≤ 2 с | 1.35 с | ✅ |
 | Goroutine delta | стабильно | 12 → 14, без роста | ✅ |
@@ -265,7 +265,7 @@ docker exec -it eventpipe-postgres psql -U postgres -d eventpipe \
 
 `.github/workflows/ci.yml` (push/PR в main), две джобы:
 
-- **unit** (timeout 15m) — services kafka/postgres/redis с health-checks; `golangci-lint` + `go test ./... -race -count=1`. Скипаются: health-матрица (требует toxiproxy) и `TestTraceConvergence` (требует Jaeger).
+- **tests** (timeout 15m) — services kafka/postgres/redis с health-checks; `golangci-lint` + `go test ./... -race -count=1`. Скипаются: health-матрица (требует toxiproxy) и `TestTraceConvergence` (требует Jaeger).
 - **chaos** (timeout 30m) — `./scripts/chaos/chaos.sh`.
 
 Soak — ночная джоба (cron), не блокирует мерж.
@@ -291,4 +291,4 @@ kubectl -n eventpipe exec -it deploy/postgres -- psql -U postgres -d eventpipe -
 - Дашборд Grafana (П27): ![Grafana dashboard](docs/img/grafana-dashboard.png)
 - Сквозной трейс в Jaeger (П25): ![Jaeger trace](docs/img/jaeger-trace.png)
 - Soak: p99 ingest 5 мс с рестартом consumerd под нагрузкой (П34): ![Soak p99](docs/img/soak_final_p99_5ms.png)
-- Профиль горутин во время soak (П34): ![Goroutines](docs/img/goroutines.png)
+- Профиль горутин во время soak (П34): ![Goroutines](docs/img/goroutines_soak.png)

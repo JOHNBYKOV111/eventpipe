@@ -78,16 +78,16 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   0 новых; 499 старых + 1 новый → ровно 1; параллельные апсерты
   одинаковых батчей под -race → суммарно ровно 500.
 
-## П13 — KIP-848: конфиг franz-go (фиксация неполная — TODO)
+## П13 — KIP-848: конфиг franz-go (закрыт)
 
-- План требовал зафиксировать результат проверки параметра
-  next-generation protocol по актуальному README franz-go — результат
-  в AGENTS.md не записан. TODO: вытащить точное имя параметра/балансера
-  из кода (cmd/consumerd, internal/consume, testkit) и дописать здесь.
-- Модель конкурентности (правила 9–10) — как в плане: одна горутина
-  на партицию в assignment, число воркеров динамическое при rebalance,
-  errgroup только WithContext, отмена через общий ctx, коммитер офсетов —
-  отдельная задача.
+- Проверено по установленной версии franz-go: поддержка next-generation
+  protocol есть — клиентская опция kgo.GroupProtocol("consumer")
+  (Go-группа GroupOpt, рядом с kgo.ConsumerGroup). Балансер —
+  CooperativeStickyBalancer (дефолт), раскладка партиций — серверная.
+- В v1 опция НЕ включена (grep по cmd/internal/testkit — пусто):
+  consumerd работает на классическом протоколе групп. Включение —
+  отдельный пункт v2 (после включения перепрогнать kill-тест П20:
+  серверные тайминги группы заменяют клиентский session timeout).
 
 ## П14 — e2e-конвейер (закрыт)
 
@@ -190,7 +190,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   а не БД.
 - **Правило узких дедлайнов (дополнение к П15)**: дедлайн теста должен
   переживать полный параллельный прогон `./... -race`. e2e
-  `pipelineDeadline` 2s → 30s (флейк: rebalance KIP-848 в разогретом
+  `pipelineDeadline` 2s → 30s (флейк: rebalance в разогретом
   Kafka не успевает за 2s). DoD проверяется фактом доставки + логом
   фактического времени.
 
@@ -302,7 +302,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
   consumerd между записью батча в БД и коммитом офсетов → рестарт той же
   группы → повторная доставка → дедуп отсекает: в БД ровно N строк,
   ep_dedup_total{result="duplicate"} == N, count не растёт в окне
-  quietWindow. Три уровня защиты: rebalance (KIP-848, П13/П15), kill
+  quietWindow. Три уровня защиты: rebalance (классический протокол групп, П13/П15), kill
   (П20), дедуп (П17) — ключевой тест идемпотентности проекта.
 - **Детерминизм kill-окна**: EVENTPIPE_KAFKA_CONSUMER_COMMIT_INTERVAL=60s
   — коммитер первого процесса не тикнет никогда; офсеты группы
@@ -351,7 +351,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 - **П11**: таблица events, уникальный индекс (source, id), сверка схемы
   через information_schema реальной БД.
 - **П28**: docker-compose финал — healthchecks, depends_on
-  service_healthy, стенд с нуля без ручных шагов (скрин в README).
+  service_healthy, стенд с нуля без ручных шагов.
 - **П29**: deploy/k8s/ — Deployment ingestd + consumerd, Service,
   ConfigMap, Secret, probes, resource limits (проверь фактический состав
   манифестов перед пушем).
@@ -402,7 +402,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 - Запуск матрицы изолирован: только с `TEST_KAFKA_BROKERS=localhost:19092`;
   остальные тесты пакета — без этой переменной (fallback — дев-стенд
   localhost:9092; порт 19092 существует только внутри матричного теста).
-- В CI (джоба unit) матрица скипается — требует toxiproxy.
+- В CI (джоба tests) матрица скипается — требует toxiproxy.
 - Порты метрик: ingestd — 9090 (дефолт), consumerd — `METRICS_PORT=9091`
   (конфиг один на оба процесса, env перекрывает только его); Prometheus
   скрейпит оба. Таблица матрицы и алерты — в README (Design decisions).
@@ -454,22 +454,21 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 - Успех = `>>> ВСЕ СЦЕНАРИИ П33 ПРОЙДЕНЫ` + зачистка окружения
   (down с удалением контейнеров и сети). Лог прогона:
   `./scripts/chaos/chaos.sh 2>&1 | tee /tmp/chaos-final.log`.
-- В CI — отдельная джоба chaos (timeout 30m), запускает скрипт после
-  юнит-джобы. Правка хаос-скрипта и сценариев = прогон скрипта локально
+- В CI — отдельная джоба chaos (timeout 30m), запускает скрипт (параллельно с джобой tests). Правка хаос-скрипта и сценариев = прогон скрипта локально
   перед пушем.
 
 ## П34 — soak и профиль горутин (закрыт)
 
 - Канонический soak: 12 минут,
-  `./scripts/load/loadgen.sh -duration 12m -workers 32` (эквивалент
-  `./bin/loadgen -duration 12m -rps 5000 -batch 100 -workers 32
+  `./scripts/load/loadgen.sh -duration 12m -workers 8` (эквивалент
+  `./bin/loadgen -duration 12m -rps 5000 -batch 100 -workers 8
   -key epk-dev-123 -out ...`).
 - Профиль горутин: `scripts/load/pprof.sh before/after`
   (/debug/pprof/goroutine до и после нагрузки), график —
-  `scripts/load/plot.py` → docs/img/goroutines.png. Критерий — delta
+  `scripts/load/plot.py` → docs/img/goroutines_soak.png. Критерий — delta
   горутин стабилен (допуск ±25), утечек нет.
-- Факт прогона: RPS ~5 200, p99 ingest 6–8 мс, p99 end-to-end 1.35 с
-  (артефакт single-node 4 vCPU, не деградация кода), goroutine delta 0 —
+- Факт прогона: RPS ~5 200, p99 ingest 5.01 мс, p99 end-to-end 1.35 с
+  (артефакт single-node 4 vCPU, не деградация кода), goroutine delta 12 → 14, без роста —
   PASS. Цели: RPS ≥ 5 000, p99 ingest ≤ 10 мс, p99 e2e ≤ 2 с.
 - Soak-крон: `.github/workflows/soak.yml`, ночной, не блокирует PR и
   мерж; падение soak — не блокер, а повод разобраться.
@@ -478,7 +477,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 ## CI (GitHub Actions)
 
 - `.github/workflows/ci.yml` (name: CI; push/PR в main), две джобы:
-  - **unit** (timeout 15m): services kafka (apache/kafka:4.0.0, KRaft,
+  - **tests** (timeout 15m): services kafka (apache/kafka:4.0.0, KRaft,
     auto_create_topics off), postgres:17, redis:7-alpine с health-checks;
     шаги — checkout, setup-go (go-version-file: go.mod),
     golangci-lint-action@v7, `go test ./... -race -count=1
@@ -486,7 +485,7 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
     `TEST_KAFKA_BROKERS=localhost:9092`, `TEST_POSTGRES_DSN` (5432),
     `TEST_REDIS_ADDR=localhost:6379` (CI-порты, не локальные).
   - **chaos** (timeout 30m): `./scripts/chaos/chaos.sh`.
-- Скип-причины в unit: матрица П26 требует toxiproxy; TestTraceConvergence
+- Скип-причины в tests: матрица П26 требует toxiproxy; TestTraceConvergence
   требует Jaeger (только в локальном компоузе).
 - Локальный полный регресс перед пушем: локальный компоуз (29092/55432/56379)
   + `TEST_*` на эти порты + `-race` + chaos.sh. В CI-портах (9092/5432/6379)
@@ -494,7 +493,6 @@ grpc_port: 50051 · metrics_port: 9090 · topic events: 6 партиций.
 
 ## Долги (не забыть)
 
-- Фиксация KIP-848 в П13 (см. TODO там же).
 - Дубли тестовых хелперов `kafkaBrokers`/`pollOne`/`isTransientFetchErr`
   (consume_test ↔ produce/dlq_writer_test.go) — вычистить в testkit
   (там уже есть CreateTopic).
