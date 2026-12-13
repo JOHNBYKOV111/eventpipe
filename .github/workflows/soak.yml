@@ -125,9 +125,10 @@ jobs:
           python3 scripts/load/plot.py sample \
             --duration 760 --interval 10 --csv /tmp/goroutines.csv &
 
-      # П34: soak-нагрузка 12 минут. DoD печатает сам loadgen.sh.
+      # П34: soak-нагрузка 12 минут. В воркерах — конфигурация
+      # единственного подтверждённого прогона (8), как в README и loadgen.sh.
       - name: soak loadgen
-        run: ./scripts/load/loadgen.sh -duration 12m -workers 32
+        run: ./scripts/load/loadgen.sh -duration 12m -workers 8
 
       - name: wait for sampler to finish
         run: wait

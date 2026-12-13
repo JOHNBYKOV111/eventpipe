@@ -170,7 +170,7 @@ Soak-прогон прошёл с рестартом consumerd посреди н
 
 ### Soak-cron
 
-Soak-тесты не блокируют PR и мерж: запускаются ночью (cron) в `.github/workflows/soak.yml`. Падение soak — не блокер, а повод разобраться.
+Soak-тесты не блокируют PR и мерж.
 
 ## Наблюдаемость
 
@@ -265,10 +265,14 @@ docker exec -it eventpipe-postgres psql -U postgres -d eventpipe \
 
 `.github/workflows/ci.yml` (push/PR в main), две джобы:
 
-- **tests** (timeout 15m) — services kafka/postgres/redis с health-checks; `golangci-lint` + `go test ./... -race -count=1`. Скипаются: health-матрица (требует toxiproxy) и `TestTraceConvergence` (требует Jaeger).
+- **tests** (timeout 15m) — services kafka/postgres/redis с health-checks;
+  `golangci-lint` + `go test ./... -race -count=1`. Скипаются: health-матрица
+  (требует toxiproxy) и `TestTraceConvergence` (требует Jaeger).
 - **chaos** (timeout 30m) — `./scripts/chaos/chaos.sh`.
 
-Soak — ночная джоба (cron), не блокирует мерж.
+Soak — джоба (`.github/workflows/soak.yml`, cron), не блокирует мерж;
+последний зафиксированный прогон —
+[`docs/img/soak_final_p99_5ms.png`](docs/img/soak_final_p99_5ms.png).
 
 ## Kubernetes (П29)
 

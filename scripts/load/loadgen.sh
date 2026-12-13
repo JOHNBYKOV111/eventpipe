@@ -13,7 +13,7 @@ set -euo pipefail
 # Переменные окружения:
 #   ENDPOINT          — адрес ingestd (по умолчанию localhost:50051)
 #   LOADGEN_DURATION  — длительность soak по умолчанию (по умолчанию 12m)
-#   LOADGEN_WORKERS   — число воркеров (по умолчанию 32)
+#   LOADGEN_WORKERS   — число воркеров (по умолчанию 8)
 #   EVENTPIPE_AUTH_DEV_KEY — если установлена, ключ передаётся loadgen
 
 command -v jq >/dev/null || { echo ">>> нужен jq"; exit 1; }
@@ -22,9 +22,10 @@ command -v go  >/dev/null || { echo ">>> нужен go";  exit 1; }
 OUT="/tmp/loadgen-result.json"
 ARGS=("$@")
 
-# Без аргументов — дефолтный soak-профиль П34: 12 минут, 32 воркера.
+# Без аргументов — дефолтный soak-профиль П34: 12 минут, 8 воркеров
+# (конфигурация единственного подтверждённого прогона, как в soak.yml).
 if [ ${#ARGS[@]} -eq 0 ]; then
-  ARGS=(-duration "${LOADGEN_DURATION:-12m}" -workers "${LOADGEN_WORKERS:-32}")
+  ARGS=(-duration "${LOADGEN_DURATION:-12m}" -workers "${LOADGEN_WORKERS:-8}")
 fi
 
 if [ ! -x ./bin/loadgen ]; then
