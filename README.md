@@ -83,10 +83,9 @@ kill Redis (fail-open), kill-тест наблюдаемости. Все — н�
 
 ## CI/CD
 
-GitHub Actions, две параллельные джобы: **tests** (15m — golangci-lint +
+GitHub Actions, две параллельные джобы: **tests** ( golangci-lint +
 `go test ./... -race` против реальных сервисов Kafka/Postgres/Redis с
-health-checks) и **chaos** (30m — полный хаос-скрипт). Soak — ночная джоба
-(cron), не блокирует PR и мерж.
+health-checks) и **chaos** (полный хаос-скрипт). Soak — не блокирует PR и мерж.
 
 ## Демонстрация
 
