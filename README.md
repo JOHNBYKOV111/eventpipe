@@ -83,9 +83,12 @@ kill Redis (fail-open), kill-тест наблюдаемости. Все — н�
 
 ## CI/CD
 
-GitHub Actions, две параллельные джобы: **tests** ( golangci-lint +
+GitHub Actions, две параллельные джобы: **tests** (golangci-lint +
 `go test ./... -race` против реальных сервисов Kafka/Postgres/Redis с
-health-checks) и **chaos** (полный хаос-скрипт). Soak — не блокирует PR и мерж.
+health-checks) и **chaos** (полный хаос-скрипт). Soak-прогон — вручную
+командой `./scripts/load/loadgen.sh -duration 12m -workers 8` по
+необходимости; последний зафиксированный прогон — в разделе
+«Производительность».
 
 ## Демонстрация
 
