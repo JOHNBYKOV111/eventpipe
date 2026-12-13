@@ -1,6 +1,6 @@
 # eventpipe
 
-**Ingest-пайплайн событий на Go: gRPC-ingest → Kafka → consumerd → Postgres (v1).**
+**Ingest-пайплайн событий: gRPC-ingest → Kafka → consumerd → Postgres (v1).**
 Полный конвейер приёма событий с гарантией идемпотентности: at-least-once доставка
 плюс двухуровневая дедупликация дают exactly-once по эффекту.
 
